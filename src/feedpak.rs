@@ -2,10 +2,11 @@
 //! back the few manifest lines the song list shows.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+pub use zip::CompressionMethod;
 
 pub const VERSION: &str = "1.19.0";
 
@@ -66,28 +67,62 @@ pub fn safe_name(text: &str) -> String {
     if joined.is_empty() { "song".into() } else { joined }
 }
 
-/// Write the pack. Audio and pictures are stored as they are; text is deflated.
-pub fn write_zip(dest: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    let part = dest.with_extension("feedpak.part");
-    let result = (|| -> Result<(), String> {
-        let mut zip = zip::ZipWriter::new(File::create(&part).map_err(|e| e.to_string())?);
-        for (name, data) in files {
-            let packed = name.ends_with(".ogg") || name.ends_with(".jpg");
-            let method = if packed { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
-            let options = zip::write::SimpleFileOptions::default().compression_method(method);
-            zip.start_file(name.as_str(), options).map_err(|e| e.to_string())?;
-            zip.write_all(data).map_err(|e| e.to_string())?;
-        }
-        zip.finish().map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => std::fs::rename(&part, dest).map_err(|e| e.to_string()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            Err(e)
-        }
+type EntryWriter<'a> = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + 'a>;
+
+enum EntryData<'a> {
+    Bytes(Vec<u8>),
+    Writer(EntryWriter<'a>),
+}
+
+pub struct Entry<'a> {
+    name: String,
+    method: CompressionMethod,
+    data: EntryData<'a>,
+}
+
+impl<'a> Entry<'a> {
+    pub fn bytes(name: impl Into<String>, method: CompressionMethod, data: Vec<u8>) -> Self {
+        Self { name: name.into(), method, data: EntryData::Bytes(data) }
     }
+
+    pub fn writer(
+        name: impl Into<String>,
+        method: CompressionMethod,
+        write: impl FnOnce(&mut dyn Write) -> io::Result<()> + 'a,
+    ) -> Self {
+        Self { name: name.into(), method, data: EntryData::Writer(Box::new(write)) }
+    }
+}
+
+pub fn write_zip<'a>(dest: &Path, entries: impl IntoIterator<Item = Entry<'a>>) -> Result<(), String> {
+    let dir = dest.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".feedpak-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut part = builder.tempfile_in(dir).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipWriter::new(part.as_file_mut());
+    for entry in entries {
+        let large = match &entry.data {
+            EntryData::Bytes(data) => data.len() as u64 >= u32::MAX as u64,
+            EntryData::Writer(_) => true,
+        };
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(entry.method)
+            .large_file(large);
+        zip.start_file(entry.name, options).map_err(|e| e.to_string())?;
+        match entry.data {
+            EntryData::Bytes(data) => zip.write_all(&data),
+            EntryData::Writer(write) => write(&mut zip),
+        }
+        .map_err(|e| e.to_string())?;
+    }
+    zip.finish().map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+    part.persist(dest).map_err(|e| e.error.to_string())?;
+    Ok(())
 }
 
 /// A song already in the folder.
@@ -198,6 +233,22 @@ mod tests {
     }
 
     #[test]
+    fn failed_entry_keeps_the_previous_pack_and_removes_its_temp_file() {
+        let dir = scratch("failed-entry");
+        let path = dir.join("song.feedpak");
+        write_zip(&path, [Entry::bytes("prior", zip::CompressionMethod::Stored, b"previous pack".to_vec())]).unwrap();
+        let previous = std::fs::read(&path).unwrap();
+        let entry = Entry::writer("audio", zip::CompressionMethod::Stored, |out| {
+            out.write_all(b"first half")?;
+            Err(std::io::Error::other("entry interrupted"))
+        });
+        assert_eq!(write_zip(&path, [entry]).unwrap_err(), "entry interrupted");
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_written_pack_reads_back_for_the_list() {
         let dir = scratch("roundtrip");
         let manifest = json!({
@@ -209,7 +260,10 @@ mod tests {
             "songsterr": {"song_id": 42, "audio": "songsterr"},
         });
         let path = dir.join("Artist - Song one.feedpak");
-        write_zip(&path, &[("manifest.yaml".into(), yaml(&manifest).into_bytes()), ("cover.jpg".into(), vec![1, 2, 3])]).unwrap();
+        write_zip(&path, [
+            Entry::bytes("manifest.yaml", CompressionMethod::Deflated, yaml(&manifest).into_bytes()),
+            Entry::bytes("cover.jpg", CompressionMethod::Stored, vec![1, 2, 3]),
+        ]).unwrap();
         let saved = &list_saved(&dir)[0];
         assert_eq!((saved.title.as_str(), saved.artist.as_str(), saved.seconds), ("Song: one", "Artist", 61.0));
         assert_eq!(saved.parts, vec!["Electric Bass", "Lead"]);

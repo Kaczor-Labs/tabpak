@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import struct
 import subprocess
 
 
@@ -76,6 +77,44 @@ def song(path, playable, backing):
     )
 
 
+def split_vorbis_preroll(source, destination):
+    # Continue the priming packet on its own page. Both decoders agree on
+    # the playable range of this layout, while file.ogg exercises fallback.
+    def page(flags, granule, serial, sequence, segments, payload):
+        header = struct.pack("<4sBBQIIIB", b"OggS", 0, flags, granule,
+                             serial, sequence, 0, len(segments))
+        data = bytearray(header + segments + payload)
+        crc = 0
+        for byte in data:
+            crc ^= byte << 24
+            for _ in range(8):
+                crc = ((crc << 1) ^ (0x04c11db7 if crc & 0x80000000 else 0)) & 0xffffffff
+        struct.pack_into("<I", data, 22, crc)
+        return data
+
+    content = source.read_bytes()
+    result = bytearray()
+    offset = 0
+    while offset < len(content):
+        flags, granule, serial, sequence, count = struct.unpack_from("<BQII4xB", content, offset + 5)
+        begin = offset + 27 + count
+        segments = content[offset + 27:begin]
+        end = begin + sum(segments)
+        if sequence < 2:
+            result.extend(content[offset:end])
+        elif sequence == 2:
+            size = segments[0]
+            assert size < 255
+            priming = content[begin:begin + size].ljust(255, b"\0")
+            result.extend(page(0, 2**64 - 1, serial, sequence, b"\xff", priming))
+            result.extend(page(1, 0, serial, sequence + 1, b"\x01", b"\x01"))
+            result.extend(page(flags, granule, serial, sequence + 2, segments[1:], content[begin + size:end]))
+        else:
+            result.extend(page(flags, granule, serial, sequence + 2, segments, content[begin:end]))
+        offset = end
+    destination.write_bytes(result)
+
+
 def short(directory):
     song(directory / "song.json", 2, 1)
     for index, (seconds, frame, channels) in enumerate([(2, 24000, 1), (2.5, 48000, 2), (3, 72000, 2)]):
@@ -87,6 +126,7 @@ def short(directory):
         ["oggenc", "-Q", "-q", "5", "-s", "1", "-o", directory / "file.ogg", wav],
         check=True,
     )
+    split_vorbis_preroll(directory / "file.ogg", directory / "copy.ogg")
     for extension, options in [
         ("flac", ["-c:a", "flac", "-metadata_header_padding", "0"]),
         ("mp3", ["-c:a", "libmp3lame", "-q:a", "4", "-write_xing", "1"]),
