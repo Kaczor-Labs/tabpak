@@ -101,6 +101,11 @@ fn is_fretted(track: &Value) -> bool {
         && (4..=8).contains(&strings)
 }
 
+fn fretted_tracks(meta: &Value) -> impl Iterator<Item = usize> + '_ {
+    meta["tracks"].as_array().into_iter().flatten().enumerate()
+        .filter_map(|(index, track)| is_fretted(track).then_some(index))
+}
+
 /// Display names: two parts with one name are told apart by their instrument, else by a number.
 fn part_names(meta: &Value, picked: &[usize]) -> Vec<String> {
     let field = |i: usize, key: &str| meta["tracks"][i][key].as_str().unwrap_or("").to_string();
@@ -137,9 +142,7 @@ fn offline(e: String) -> String {
 /// Fetch a song's guitar and bass parts and the videos synced to it.
 pub fn load_song(song_id: u64) -> Result<Song, String> {
     let meta = songsterr::meta(song_id).map_err(offline)?;
-    let empty = Vec::new();
-    let listed = meta["tracks"].as_array().unwrap_or(&empty);
-    let fretted: Vec<usize> = (0..listed.len()).filter(|&i| is_fretted(&listed[i])).collect();
+    let fretted: Vec<_> = fretted_tracks(&meta).collect();
     if fretted.is_empty() {
         return Err("This tab has no guitar or bass part to convert.".into());
     }
@@ -150,13 +153,27 @@ pub fn load_song(song_id: u64) -> Result<Song, String> {
         (tracks, videos.join().unwrap_or_else(|_| Ok(Vec::new())))
     });
     let tracks: Vec<Value> = tracks.into_iter().collect::<Result<_, _>>().map_err(offline)?;
+    let mut song = song_from(&meta, tracks, videos.unwrap_or_default())?;
+    song.id = song_id;
+    Ok(song)
+}
 
+/// Assemble a song from its metadata, fretted tracks in metadata order, and synced videos.
+pub fn song_from(meta: &Value, tracks: Vec<Value>, videos: Vec<Value>) -> Result<Song, String> {
+    let listed = meta["tracks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let fretted: Vec<_> = fretted_tracks(meta).collect();
+    if fretted.is_empty() {
+        return Err("This tab has no guitar or bass part to convert.".into());
+    }
+    if tracks.len() != fretted.len() {
+        return Err("Some guitar or bass parts of this tab are missing.".into());
+    }
     let order = chart::unroll(&tracks[0]);
     let slots = chart::walk(&tracks[0], &order);
     let nominal: Vec<f64> = slots.iter().map(|s| s.seconds).collect();
     let (starts, _) = chart::slot_times(&nominal, &[]);
 
-    let names = part_names(&meta, &fretted);
+    let names = part_names(meta, &fretted);
     let mut parts = Vec::new();
     for ((&index, track), name) in fretted.iter().zip(tracks).zip(names) {
         let bass = songsterr::is_bass_program(track["instrumentId"].as_i64().unwrap_or(-1));
@@ -185,7 +202,6 @@ pub fn load_song(song_id: u64) -> Result<Song, String> {
     }
 
     let videos = videos
-        .unwrap_or_default()
         .iter()
         .filter(|v| v["status"].as_str().unwrap_or("done") == "done")
         .filter_map(|v| {
@@ -198,7 +214,7 @@ pub fn load_song(song_id: u64) -> Result<Song, String> {
         .collect();
     let synth = meta["audios"]["current"]["hash"].as_str().or(meta["audioV4"].as_str()).filter(|s| !s.is_empty());
     Ok(Song {
-        id: song_id,
+        id: meta["songId"].as_u64().unwrap_or_default(),
         revision: meta["revisionId"].as_i64().unwrap_or(0),
         title: meta["title"].as_str().unwrap_or("Untitled").to_string(),
         artist: meta["artist"].as_str().unwrap_or("Unknown artist").to_string(),
@@ -312,7 +328,11 @@ fn stem_url(song: &Song, hash: &str, track: usize) -> String {
 }
 
 /// Songsterr's sound for every sounding track, decoded; `report` gets 0 to 1.
-fn songsterr_stems(song: &Song, report: &mut dyn FnMut(f32)) -> Result<Vec<(usize, Pcm)>, String> {
+fn songsterr_stems(
+    song: &Song,
+    get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync),
+    report: &mut dyn FnMut(f32),
+) -> Result<Vec<(usize, Pcm)>, String> {
     let hash = song.synth.as_deref().ok_or("Songsterr has no sound of its own for this tab. Use the recording instead.")?;
     let (tx, rx) = mpsc::channel();
     let total = song.sounding.len();
@@ -321,7 +341,7 @@ fn songsterr_stems(song: &Song, report: &mut dyn FnMut(f32)) -> Result<Vec<(usiz
             let tx = tx.clone();
             scope.spawn(move || {
                 for &track in song.sounding.iter().skip(lane).step_by(4) {
-                    let pcm = songsterr::http_get(&stem_url(song, hash, track)).and_then(|data| audio::decode_bytes(data, "opus"));
+                    let pcm = get(&stem_url(song, hash, track)).and_then(|data| audio::decode_bytes(data, "opus"));
                     let _ = tx.send((track, pcm));
                 }
             });
@@ -349,6 +369,16 @@ fn json_bytes(value: &Value) -> Vec<u8> {
 /// Convert the picked parts and write the feedpak. `report` gets each step and how far it is (0 to 1, or
 /// negative when there is no telling).
 pub fn convert(song: &Song, req: &Request, report: &mut dyn FnMut(Step, f32)) -> Result<Done, String> {
+    convert_with(song, req, &songsterr::http_get, report)
+}
+
+/// Convert with a supplied fetcher for Songsterr stems and video thumbnails.
+pub fn convert_with(
+    song: &Song,
+    req: &Request,
+    get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync),
+    report: &mut dyn FnMut(Step, f32),
+) -> Result<Done, String> {
     let picked: Vec<&Part> = song.parts.iter().filter(|p| req.parts.contains(&p.index)).collect();
     if picked.is_empty() {
         return Err("Pick at least one part.".into());
@@ -364,7 +394,7 @@ pub fn convert(song: &Song, req: &Request, report: &mut dyn FnMut(Step, f32)) ->
     let mut recording: Option<Pcm> = None;
     let (label, kind) = match &req.source {
         Source::Songsterr => {
-            stems = songsterr_stems(song, &mut |f| report(Step::Audio, f))?;
+            stems = songsterr_stems(song, get, &mut |f| report(Step::Audio, f))?;
             ("Songsterr sound".to_string(), "songsterr")
         }
         Source::File(path) => {
@@ -517,7 +547,7 @@ pub fn convert(song: &Song, req: &Request, report: &mut dyn FnMut(Step, f32)) ->
     fields.insert("song_timeline".into(), json!("song_timeline.json"));
     let mut cover_ids: Vec<String> = video.iter().map(|v| v.id.clone()).collect();
     cover_ids.extend(candidates(song, None).into_iter().map(|v| v.id));
-    if let Some(cover) = cover_ids.iter().take(3).find_map(|id| audio::cover(id)) {
+    if let Some(cover) = cover_ids.iter().take(3).find_map(|id| audio::cover_with(id, get)) {
         files.push(("cover.jpg".into(), cover));
         fields.insert("cover".into(), json!("cover.jpg"));
     }

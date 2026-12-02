@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "tabpak-harness"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+qrs-audio = { git = "https://github.com/arpan2711/quickRS-player", tag = "v0.5.6" }
+qrs-formats = { git = "https://github.com/arpan2711/quickRS-player", tag = "v0.5.6" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tabpak = { path = ".." }
+tempfile = "3"
+toml_edit = "0.25"

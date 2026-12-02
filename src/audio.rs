@@ -275,7 +275,14 @@ pub fn encode_ogg(pcm: &Pcm) -> Result<Vec<u8>, String> {
 
 /// The video's thumbnail cut to a square JPEG; a song without a cover is fine.
 pub fn cover(video_id: &str) -> Option<Vec<u8>> {
-    let raw = http_get(&format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")).ok()?;
+    cover_with(video_id, &http_get)
+}
+
+pub(crate) fn cover_with(
+    video_id: &str,
+    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Option<Vec<u8>> {
+    let raw = get(&format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")).ok()?;
     square_jpeg(&raw, 600)
 }
 

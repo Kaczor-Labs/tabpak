@@ -1,0 +1,80 @@
+{
+  "stems": {
+    "flac": {
+      "full": {
+        "rate": 16000,
+        "channels": 1,
+        "frames": 32000,
+        "first_impulse": 4000,
+        "last_impulse": 24000
+      }
+    },
+    "m4a": {
+      "full": {
+        "rate": 16000,
+        "channels": 1,
+        "frames": 33792,
+        "first_impulse": 5024,
+        "last_impulse": 25024
+      }
+    },
+    "mp3": {
+      "full": {
+        "rate": 16000,
+        "channels": 1,
+        "frames": 31680,
+        "first_impulse": 3953,
+        "last_impulse": 23953
+      }
+    },
+    "ogg": {
+      "full": {
+        "rate": 16000,
+        "channels": 1,
+        "frames": 31744,
+        "first_impulse": 3744,
+        "last_impulse": 23744
+      }
+    },
+    "songsterr": {
+      "backing": {
+        "rate": 48000,
+        "channels": 2,
+        "frames": 144000,
+        "first_impulse": 72000,
+        "last_impulse": 72000
+      },
+      "bass": {
+        "rate": 48000,
+        "channels": 2,
+        "frames": 120000,
+        "first_impulse": 48000,
+        "last_impulse": 48000
+      },
+      "full": {
+        "rate": 48000,
+        "channels": 2,
+        "frames": 144000,
+        "first_impulse": 24000,
+        "last_impulse": 72000
+      },
+      "lead": {
+        "rate": 48000,
+        "channels": 1,
+        "frames": 96000,
+        "first_impulse": 24000,
+        "last_impulse": 24000
+      }
+    },
+    "wav": {
+      "full": {
+        "rate": 16000,
+        "channels": 1,
+        "frames": 32000,
+        "first_impulse": 4000,
+        "last_impulse": 24000
+      }
+    }
+  },
+  "repeated_encode_samples_equal": true
+}
