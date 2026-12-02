@@ -1,23 +1,28 @@
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::{self, Cursor, Write};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-use super::{ENCODE_BLOCK, Envelope, PacketDecoder, has_packet_start_trim, ogg_encoder, probe, track_params};
+use super::{
+    ENCODE_BLOCK, Envelope, PacketDecoder, has_packet_start_trim, ogg_encoder, probe, track_params,
+};
 use symphonia::core::formats::{FormatReader, TrackType};
-use vorbis_rs::VorbisEncoder;
+
+mod workers;
+use workers::{Halted, Pool, Reply, Stop, Work};
 
 pub(crate) struct PartAudio {
     pub starts: Vec<f64>,
     pub last_sound: f64,
-    pub ogg: Vec<u8>,
+    pub ogg: File,
 }
 
 pub(crate) struct StemMix {
     pub parts: BTreeMap<usize, PartAudio>,
-    pub backing: Option<Vec<u8>>,
-    pub full: Vec<u8>,
+    pub backing: Option<File>,
+    pub full: File,
     pub seconds: f64,
 }
 
@@ -26,14 +31,62 @@ pub(crate) enum MixError {
     Rates(BTreeSet<u32>),
     Empty,
     Encode(String),
+    Write(String),
+    Cancelled,
 }
 
+pub(crate) struct Processing<'a> {
+    pub workers: NonZeroUsize,
+    pub cancelled: &'a dyn Fn() -> bool,
+    #[cfg(test)]
+    pub fault: Option<Fault>,
+}
+
+impl<'a> Processing<'a> {
+    pub fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
+        let workers = std::env::var("TABPAK_STEM_WORKERS")
+            .ok()
+            .and_then(|value| value.parse::<NonZeroUsize>().ok())
+            .or_else(|| std::thread::available_parallelism().ok())
+            .unwrap_or(NonZeroUsize::MIN);
+        Self {
+            workers: workers.min(NonZeroUsize::new(workers::MAX_WORKERS).unwrap()),
+            cancelled,
+            #[cfg(test)]
+            fault: None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    Encode,
+    FullDisk,
+}
+
+#[cfg(test)]
+type SinkWriter = fn(&mut File, &[u8]) -> io::Result<()>;
+
+#[cfg(test)]
+impl Fault {
+    fn writer(self) -> Option<SinkWriter> {
+        (self == Self::FullDisk).then_some(|_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected disk is full",
+            ))
+        })
+    }
+}
+
+#[derive(Clone)]
 struct Source {
     index: usize,
     bytes: StemBytes,
     rate: u32,
     channels: usize,
-    packet_trim: Option<bool>,
+    packet_trim: bool,
 }
 
 #[derive(Clone)]
@@ -52,33 +105,53 @@ fn open(bytes: &StemBytes) -> Result<Box<dyn FormatReader>, String> {
 impl Source {
     fn new(index: usize, bytes: Vec<u8>) -> Result<Self, String> {
         let bytes = StemBytes(Arc::new(bytes));
-        let format = open(&bytes)?;
-        let track = format.default_track(TrackType::Audio).ok_or("no audio track")?;
-        let params = track_params(track)?;
-        let rate = params.sample_rate.filter(|&rate| rate > 0).ok_or("no sample rate")?;
-        let channels = params.channels.as_ref().map(|channels| channels.count()).filter(|&count| count > 0).ok_or("no audio channels")?;
-        Ok(Self { index, bytes, rate, channels, packet_trim: None })
+        let mut format = open(&bytes)?;
+        let track = format
+            .default_track(TrackType::Audio)
+            .ok_or("no audio track")?
+            .clone();
+        let params = track_params(&track)?;
+        let rate = params
+            .sample_rate
+            .filter(|&rate| rate > 0)
+            .ok_or("no sample rate")?;
+        let channels = params
+            .channels
+            .as_ref()
+            .map(|channels| channels.count())
+            .filter(|&count| count > 0)
+            .ok_or("no audio channels")?;
+        let packet_trim = track
+            .delay
+            .filter(|&delay| delay > 0)
+            .map(|_| has_packet_start_trim(&mut *format, &track))
+            .transpose()?
+            .unwrap_or(false);
+        Ok(Self {
+            index,
+            bytes,
+            rate,
+            channels,
+            packet_trim,
+        })
     }
 
-    fn decoder(&mut self) -> Result<StemDecoder, String> {
-        let mut format = open(&self.bytes)?;
-        let track = format.default_track(TrackType::Audio).ok_or("no audio track")?.clone();
-        let delay = track.delay.unwrap_or(0) as usize;
-        if delay > 0 && self.packet_trim.is_none() {
-            self.packet_trim = Some(has_packet_start_trim(&mut *format, &track)?);
-            format = open(&self.bytes)?;
-        }
+    fn decoder(self) -> Result<StemDecoder, ReadError> {
+        let format = open(&self.bytes)?;
+        let track = format
+            .default_track(TrackType::Audio)
+            .ok_or("no audio track")?
+            .clone();
+        let track_delay = track.delay.unwrap_or(0) as usize;
         let packets = PacketDecoder::new(format, &track)?;
         Ok(StemDecoder {
             packets,
             rate: self.rate,
             channels: self.channels,
-            block: (0..self.channels.min(2)).map(|_| Vec::with_capacity(ENCODE_BLOCK)).collect(),
             at: 0,
-            ended: false,
-            track_delay: delay,
-            packet_trim: self.packet_trim.unwrap_or(false),
-            skip: if self.packet_trim == Some(true) { 0 } else { delay },
+            track_delay,
+            packet_trim: self.packet_trim,
+            skip: if self.packet_trim { 0 } else { track_delay },
         })
     }
 }
@@ -86,81 +159,62 @@ impl Source {
 enum ReadError {
     Decode(String),
     Trim(bool),
+    Cancelled,
 }
 
-type StemError = (usize, ReadError);
-
-struct StemDecoder {
-    packets: PacketDecoder,
-    rate: u32,
-    channels: usize,
-    block: Vec<Vec<f32>>,
-    at: usize,
-    ended: bool,
-    track_delay: usize,
-    packet_trim: bool,
-    skip: usize,
+impl From<String> for ReadError {
+    fn from(error: String) -> Self {
+        Self::Decode(error)
+    }
 }
 
-impl StemDecoder {
-    fn read_block(&mut self) -> Result<(), ReadError> {
-        self.block.iter_mut().for_each(Vec::clear);
-        while !self.ended && self.block[0].len() < ENCODE_BLOCK {
-            if self.at == self.packets.samples().len() {
-                let Some((rate, channels)) = self.packets.next(false).map_err(ReadError::Decode)? else {
-                    self.packets.check_audio().map_err(ReadError::Decode)?;
-                    if self.track_delay > 0 && self.packet_trim != self.packets.trimmed_start {
-                        return Err(ReadError::Trim(self.packets.trimmed_start));
-                    }
-                    self.ended = true;
-                    break;
-                };
-                if (rate, channels) != (self.rate, self.channels) {
-                    return Err(ReadError::Decode("audio format changed while decoding".into()));
-                }
-                let skipped = self.skip.min(self.packets.samples().len() / channels);
-                self.skip -= skipped;
-                self.at = skipped * channels;
+impl From<&str> for ReadError {
+    fn from(error: &str) -> Self {
+        Self::Decode(error.into())
+    }
+}
+
+enum Failure {
+    Decode(usize, ReadError),
+    Encode(String),
+    Write(String),
+    Worker(String),
+    Cancelled,
+}
+
+impl Failure {
+    fn write(error: io::Error) -> Self {
+        Self::Write(error.to_string())
+    }
+}
+
+impl From<Failure> for MixError {
+    fn from(error: Failure) -> Self {
+        match error {
+            Failure::Decode(_, ReadError::Decode(error)) => Self::Decode(error),
+            Failure::Decode(_, ReadError::Trim(_)) => {
+                Self::Decode("audio delay changed while decoding".into())
             }
-            let need = (ENCODE_BLOCK - self.block[0].len()) * self.channels;
-            let samples = self.packets.samples();
-            let end = (self.at + need).min(samples.len());
-            let block = &samples[self.at..end];
-            if self.channels == 1 {
-                self.block[0].extend_from_slice(block);
-            } else {
-                let [left, right] = self.block.as_mut_slice() else { unreachable!() };
-                for frame in block.chunks_exact(self.channels) {
-                    left.push(frame[0]);
-                    right.push(frame[1]);
-                }
-            }
-            self.at = end;
+            Failure::Cancelled | Failure::Decode(_, ReadError::Cancelled) => Self::Cancelled,
+            Failure::Encode(error) | Failure::Worker(error) => Self::Encode(error),
+            Failure::Write(error) => Self::Write(error),
         }
-        Ok(())
     }
 }
 
-fn open_pass(sources: &mut [Source]) -> Result<Vec<StemDecoder>, StemError> {
-    sources.iter_mut().enumerate().map(|(i, source)| {
-        source.decoder().map_err(|error| (i, ReadError::Decode(error)))
-    }).collect()
+#[derive(Default)]
+struct Block {
+    channels: [Vec<f32>; 2],
 }
 
-fn read_pass(stems: &mut [StemDecoder]) -> Result<bool, StemError> {
-    let mut has_frames = false;
-    for (i, stem) in stems.iter_mut().enumerate() {
-        stem.read_block().map_err(|error| (i, error))?;
-        has_frames |= !stem.block[0].is_empty();
+impl Block {
+    fn frames(&self) -> usize {
+        self.channels[0].len()
     }
-    Ok(has_frames)
-}
 
-fn sum<'a>(mix: &mut [Vec<f32>; 2], stems: impl Iterator<Item = &'a StemDecoder>) {
-    mix.iter_mut().for_each(Vec::clear);
-    for stem in stems {
-        for (c, out) in mix.iter_mut().enumerate() {
-            let channel = &stem.block[c.min(stem.block.len() - 1)];
+    fn add(&mut self, block: &Self, channels: usize) {
+        for (c, out) in self.channels.iter_mut().enumerate() {
+            let channel = &block.channels[c.min(channels - 1)];
             if out.len() < channel.len() {
                 out.resize(channel.len(), 0.0);
             }
@@ -171,108 +225,317 @@ fn sum<'a>(mix: &mut [Vec<f32>; 2], stems: impl Iterator<Item = &'a StemDecoder>
     }
 }
 
+enum Decoder {
+    Pending(Source),
+    Open(StemDecoder),
+}
+
+impl Decoder {
+    fn read_block(self, stop: &Stop) -> Result<(Option<Self>, Block), ReadError> {
+        let mut decoder = match self {
+            Self::Pending(source) => source.decoder()?,
+            Self::Open(decoder) => decoder,
+        };
+        let mut block = Block::default();
+        for channel in &mut block.channels[..decoder.channels.min(2)] {
+            channel.reserve_exact(ENCODE_BLOCK);
+        }
+        let ended = decoder.read_block(&mut block, stop)?;
+        Ok(((!ended).then_some(Self::Open(decoder)), block))
+    }
+}
+
+struct StemDecoder {
+    packets: PacketDecoder,
+    rate: u32,
+    channels: usize,
+    at: usize,
+    track_delay: usize,
+    packet_trim: bool,
+    skip: usize,
+}
+
+impl StemDecoder {
+    fn read_block(&mut self, block: &mut Block, stop: &Stop) -> Result<bool, ReadError> {
+        while block.frames() < ENCODE_BLOCK {
+            if self.at == self.packets.samples().len() {
+                if stop.stopped() {
+                    return Err(ReadError::Cancelled);
+                }
+                let Some((rate, channels)) = self.packets.next(true)? else {
+                    self.packets.check_audio()?;
+                    if self.track_delay > 0 && self.packet_trim != self.packets.trimmed_start {
+                        return Err(ReadError::Trim(self.packets.trimmed_start));
+                    }
+                    return Ok(true);
+                };
+                if (rate, channels) != (self.rate, self.channels) {
+                    return Err("audio format changed while decoding".into());
+                }
+                let skipped = self.skip.min(self.packets.samples().len() / channels);
+                self.skip -= skipped;
+                self.at = skipped * channels;
+            }
+            let need = (ENCODE_BLOCK - block.frames()) * self.channels;
+            let samples = self.packets.samples();
+            let end = (self.at + need).min(samples.len());
+            let samples = &samples[self.at..end];
+            let [left, right] = &mut block.channels;
+            if self.channels == 1 {
+                left.extend_from_slice(samples);
+            } else {
+                for frame in samples.chunks_exact(self.channels) {
+                    left.push(frame[0]);
+                    right.push(frame[1]);
+                }
+            }
+            self.at = end;
+        }
+        Ok(false)
+    }
+}
+
+struct Pass {
+    decoders: Vec<Option<Decoder>>,
+}
+
+impl Pass {
+    fn new(sources: &[Source]) -> Self {
+        Self {
+            decoders: sources
+                .iter()
+                .cloned()
+                .map(|source| Some(Decoder::Pending(source)))
+                .collect(),
+        }
+    }
+
+    fn read_round(
+        &mut self,
+        pool: &Pool<'_>,
+        mut consume: impl FnMut(Vec<(usize, Block)>) -> Result<(), Halted>,
+    ) -> Result<bool, Halted> {
+        let mut has_frames = false;
+        for (batch, decoders) in self.decoders.chunks_mut(pool.width()).enumerate() {
+            let offset = batch * pool.width();
+            let jobs = decoders
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(slot, decoder)| {
+                    let lane = (batch + slot) % pool.width();
+                    Some((lane, Work::Decode(offset + slot, decoder.take()?)))
+                });
+            let mut blocks = Vec::new();
+            for reply in pool.batch(jobs)? {
+                let Reply::Decoded(index, decoder, block) = reply else {
+                    unreachable!()
+                };
+                decoders[index - offset] = decoder;
+                if block.frames() > 0 {
+                    has_frames = true;
+                    blocks.push((index, block));
+                }
+            }
+            consume(blocks)?;
+        }
+        Ok(has_frames)
+    }
+}
+
 struct Analysis {
     envelopes: Vec<Option<Envelope>>,
     frames: u64,
     gain: f32,
 }
 
-fn analyze(sources: &mut [Source], picked: &[usize], rate: u32) -> Result<Analysis, StemError> {
-    let mut envelopes: Vec<_> = sources.iter().map(|s| picked.contains(&s.index).then(|| Envelope::new(rate))).collect();
-    let mut stems = open_pass(sources)?;
-    let mut full = [Vec::new(), Vec::new()];
+fn analyze(
+    pool: &Pool<'_>,
+    sources: &[Source],
+    picked: &[usize],
+    rate: u32,
+) -> Result<Analysis, Halted> {
+    let mut envelopes: Vec<_> = sources
+        .iter()
+        .map(|s| picked.contains(&s.index).then(|| Envelope::new(rate)))
+        .collect();
+    let mut pass = Pass::new(sources);
     let (mut frames, mut peak) = (0, 0.0f32);
-    while read_pass(&mut stems)? {
-        sum(&mut full, stems.iter());
-        frames += full[0].len() as u64;
-        peak = full.iter().flatten().fold(peak, |m, x| m.max(x.abs()));
-        for (envelope, stem) in envelopes.iter_mut().zip(&stems) {
-            if let Some(envelope) = envelope {
-                envelope.push(&stem.block);
+    loop {
+        let mut full = Block::default();
+        if !pass.read_round(pool, |blocks| {
+            for (index, block) in blocks {
+                let channels = sources[index].channels.min(2);
+                full.add(&block, channels);
+                if let Some(envelope) = &mut envelopes[index] {
+                    envelope.push(&block.channels[..channels]);
+                }
             }
+            Ok(())
+        })? {
+            break;
         }
+        frames += full.frames() as u64;
+        peak = full
+            .channels
+            .iter()
+            .flatten()
+            .fold(peak, |m, x| m.max(x.abs()));
     }
-    Ok(Analysis { envelopes, frames, gain: if peak > 0.98 { 0.98 / peak } else { 1.0 } })
+    Ok(Analysis {
+        envelopes,
+        frames,
+        gain: if peak > 0.98 { 0.98 / peak } else { 1.0 },
+    })
 }
 
 const ENCODED_LIMIT: usize = 128 * 1024 * 1024;
 
-struct Encoded {
-    bytes: Vec<u8>,
-    total: Rc<Cell<usize>>,
+struct Encoded<'a> {
+    file: File,
+    total: &'a Mutex<usize>,
+    stop: &'a Stop,
+    #[cfg(test)]
+    write: Option<SinkWriter>,
 }
 
-impl Write for Encoded {
+impl Write for Encoded<'_> {
     fn write(&mut self, block: &[u8]) -> io::Result<usize> {
-        let total = self.total.get() + block.len();
-        if total > ENCODED_LIMIT {
-            return Err(io::Error::other("encoded stems exceed the 128 MiB song limit"));
+        if self.stop.stopped() {
+            return Err(io::Error::other("stem processing was cancelled"));
         }
-        self.bytes.extend_from_slice(block);
-        self.total.set(total);
-        Ok(block.len())
+        {
+            let mut total = self.total.lock().unwrap();
+            *total = total
+                .checked_add(block.len())
+                .filter(|&next| next <= ENCODED_LIMIT)
+                .ok_or_else(|| io::Error::other("encoded stems exceed the 128 MiB song limit"))?;
+        }
+        #[cfg(test)]
+        let result = match self.write {
+            Some(write) => write(&mut self.file, block),
+            None => self.file.write_all(block),
+        };
+        #[cfg(not(test))]
+        let result = self.file.write_all(block);
+        result
+            .inspect_err(|error| {
+                self.stop.fail(Failure::Write(error.to_string()));
+            })
+            .map(|()| block.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.file.flush()
     }
 }
 
-fn encode_block(encoder: &mut VorbisEncoder<Encoded>, block: &mut [Vec<f32>], gain: f32) -> Result<(), MixError> {
-    if !block[0].is_empty() {
-        block.iter_mut().flatten().for_each(|sample| *sample *= gain);
-        encoder.encode_audio_block(block).map_err(|e| MixError::Encode(e.to_string()))?;
+#[derive(Clone, Copy)]
+struct Stream {
+    id: usize,
+    channels: usize,
+}
+
+impl Stream {
+    fn lane(self, pool: &Pool<'_>) -> usize {
+        // Vorbis state stays on the thread that created it.
+        self.id % pool.width()
     }
-    Ok(())
 }
 
-fn finish(encoder: VorbisEncoder<Encoded>) -> Result<Vec<u8>, MixError> {
-    encoder.finish().map(|out| out.bytes).map_err(|e| MixError::Encode(e.to_string()))
-}
-
-fn encode(sources: &mut [Source], rate: u32, analysis: Analysis) -> Result<StemMix, MixError> {
-    let total = Rc::new(Cell::new(0));
-    let encoder = |count| ogg_encoder(rate, count, Encoded { bytes: Vec::new(), total: Rc::clone(&total) }).map_err(MixError::Encode);
-    let mut parts = analysis.envelopes.iter().zip(sources.iter())
-        .map(|(envelope, source)| envelope.as_ref().map(|_| encoder(source.channels.min(2))).transpose())
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut backing_encoder = parts.iter().any(Option::is_none).then(|| encoder(2)).transpose()?;
-    let mut full_encoder = encoder(2)?;
-    let mut stems = open_pass(sources).map_err(decode_error)?;
-    let mut full = [Vec::new(), Vec::new()];
-    let mut backing = [Vec::new(), Vec::new()];
-    while read_pass(&mut stems).map_err(decode_error)? {
-        sum(&mut full, stems.iter());
-        encode_block(&mut full_encoder, &mut full, analysis.gain)?;
-        if let Some(encoder) = &mut backing_encoder {
-            sum(&mut backing, stems.iter().zip(&parts).filter_map(|(stem, part)| part.is_none().then_some(stem)));
-            encode_block(encoder, &mut backing, analysis.gain)?;
+fn encode(
+    pool: &Pool<'_>,
+    sources: &[Source],
+    rate: u32,
+    analysis: Analysis,
+) -> Result<StemMix, Halted> {
+    let full = Stream { id: 0, channels: 2 };
+    let backing = Stream { id: 1, channels: 2 };
+    let has_backing = analysis.envelopes.iter().any(Option::is_none);
+    let parts: Vec<_> = sources
+        .iter()
+        .zip(&analysis.envelopes)
+        .scan(2, |id, (source, envelope)| {
+            Some(envelope.as_ref().map(|_| {
+                let stream = Stream {
+                    id: *id,
+                    channels: source.channels.min(2),
+                };
+                *id += 1;
+                stream
+            }))
+        })
+        .collect();
+    let mut pass = Pass::new(sources);
+    loop {
+        let (mut full_block, mut backing_block) = (Block::default(), Block::default());
+        if !pass.read_round(pool, |blocks| {
+            let jobs = blocks.into_iter().filter_map(|(index, block)| {
+                let channels = sources[index].channels.min(2);
+                full_block.add(&block, channels);
+                if parts[index].is_none() {
+                    backing_block.add(&block, channels);
+                }
+                let stream = parts[index]?;
+                Some((
+                    stream.lane(pool),
+                    Work::Encode(stream, block, analysis.gain),
+                ))
+            });
+            pool.batch(jobs)?;
+            Ok(())
+        })? {
+            break;
         }
-        for (stem, part) in stems.iter_mut().zip(&mut parts) {
-            if let Some(encoder) = part {
-                encode_block(encoder, &mut stem.block, analysis.gain)?;
-            }
+        let mut mixes = [Some(full_block), has_backing.then_some(backing_block)];
+        for (index, blocks) in mixes.chunks_mut(pool.width()).enumerate() {
+            pool.batch(blocks.iter_mut().enumerate().filter_map(|(slot, block)| {
+                let stream = [full, backing][index * pool.width() + slot];
+                Some((
+                    stream.lane(pool),
+                    Work::Encode(stream, block.take()?, analysis.gain),
+                ))
+            }))?;
         }
     }
-    let mut picked = BTreeMap::new();
-    for ((source, part), envelope) in sources.iter().zip(parts).zip(analysis.envelopes) {
-        if let Some((encoder, envelope)) = part.zip(envelope) {
+
+    let mut streams = vec![Some(full), has_backing.then_some(backing)];
+    streams.extend(parts.iter().flatten().copied().map(Some));
+    let mut files = BTreeMap::new();
+    for batch in streams.chunks(pool.width()) {
+        for reply in pool.batch(
+            batch
+                .iter()
+                .flatten()
+                .map(|&stream| (stream.lane(pool), Work::Finish(stream))),
+        )? {
+            let Reply::Finished(id, file) = reply else {
+                unreachable!()
+            };
+            files.insert(id, file);
+        }
+    }
+    let parts = sources
+        .iter()
+        .zip(parts)
+        .zip(analysis.envelopes)
+        .filter_map(|((source, part), envelope)| {
+            let (stream, envelope) = part.zip(envelope)?;
             let (starts, last_sound) = envelope.onsets();
-            picked.insert(source.index, PartAudio { starts, last_sound, ogg: finish(encoder)? });
-        }
-    }
+            Some((
+                source.index,
+                PartAudio {
+                    starts,
+                    last_sound,
+                    ogg: files.remove(&stream.id).unwrap(),
+                },
+            ))
+        })
+        .collect();
     Ok(StemMix {
-        parts: picked,
-        backing: backing_encoder.map(finish).transpose()?,
-        full: finish(full_encoder)?,
+        parts,
+        backing: files.remove(&backing.id),
+        full: files.remove(&full.id).unwrap(),
         seconds: analysis.frames as f64 / f64::from(rate),
-    })
-}
-
-fn decode_error((_, error): StemError) -> MixError {
-    MixError::Decode(match error {
-        ReadError::Decode(error) => error,
-        ReadError::Trim(_) => "audio delay changed while decoding".into(),
     })
 }
 
@@ -280,6 +543,8 @@ pub(crate) fn mix(
     stems: Vec<(usize, Vec<u8>)>,
     is_listed: impl Fn(usize) -> bool,
     picked: &[usize],
+    scratch: &Path,
+    processing: &Processing<'_>,
 ) -> Result<StemMix, MixError> {
     let mut sources = Vec::new();
     for (index, bytes) in stems {
@@ -296,31 +561,50 @@ pub(crate) fn mix(
         if rates.len() > 1 {
             return Err(MixError::Rates(rates));
         }
-        match analyze(&mut sources, picked, rate) {
-            Ok(analysis) => return encode(&mut sources, rate, analysis),
-            Err((i, ReadError::Trim(trim))) => sources[i].packet_trim = Some(trim),
-            Err((i, ReadError::Decode(error))) if is_listed(sources[i].index) => return Err(MixError::Decode(error)),
-            Err((i, ReadError::Decode(_))) => {
-                // Discard any peak and envelope data that included the failed stem.
-                sources.remove(i);
+        let analysis = match workers::run(rate, scratch, processing, |pool| {
+            analyze(pool, &sources, picked, rate)
+        }) {
+            Ok(analysis) => analysis,
+            Err(Failure::Decode(i, ReadError::Trim(trim))) => {
+                sources[i].packet_trim = trim;
+                continue;
             }
-        }
+            Err(Failure::Decode(i, ReadError::Decode(_))) if !is_listed(sources[i].index) => {
+                // A failed unlisted stem may already have contributed to the peak.
+                sources.remove(i);
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        return workers::run(rate, scratch, processing, |pool| {
+            let mix = encode(pool, &sources, rate, analysis)?;
+            pool.check_cancelled()?;
+            Ok(mix)
+        })
+        .map_err(MixError::from);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Seek;
 
     #[test]
     fn encoded_stems_share_one_limit_including_final_writes() {
-        let total = Rc::new(Cell::new(ENCODED_LIMIT - 3));
-        let sink = || Encoded { bytes: Vec::new(), total: Rc::clone(&total) };
+        let total = Mutex::new(ENCODED_LIMIT - 3);
+        let stop = Stop::default();
+        let sink = || Encoded {
+            file: tempfile::tempfile().unwrap(),
+            total: &total,
+            stop: &stop,
+            write: None,
+        };
         let mut first = sink();
         let mut second = sink();
         first.write_all(&[0, 0]).unwrap();
         assert!(second.write_all(&[0, 0]).is_err());
-        assert!(second.bytes.is_empty());
+        assert_eq!(second.file.stream_position().unwrap(), 0);
         second.write_all(&[0]).unwrap();
         assert!(first.write_all(&[0]).is_err());
     }
