@@ -243,6 +243,36 @@ fn repeated_encode_samples_equal() -> bool {
     same_samples(&encode_and_decode(), &encode_and_decode())
 }
 
+fn check_buffered_stem_samples(inputs: &Path, actual: &PackAudio) {
+    use tabpak::audio::{decode_bytes, encode_ogg, mix};
+
+    let read = |index: usize| {
+        let bytes = fs::read(inputs.join(format!("{index}.opus"))).unwrap();
+        decode_bytes(bytes, "opus").unwrap()
+    };
+    let (lead, bass, third) = (read(0), read(1), read(2));
+    let full = mix(&[&lead, &bass, &third]).unwrap();
+    let backing = mix(&[&third]).unwrap();
+    assert!(full.peak() <= 0.98, "fixture should use unity gain");
+    for (id, pcm) in [
+        ("lead", lead),
+        ("bass", bass),
+        ("backing", backing),
+        ("full", full),
+    ] {
+        let expected = decode(&EncodedAudio {
+            data: encode_ogg(&pcm).unwrap(),
+            codec: Codec::Ogg,
+            origin: id.into(),
+        })
+        .unwrap();
+        assert!(
+            same_samples(&actual.stems[id], &expected),
+            "{id}: buffered samples differ"
+        );
+    }
+}
+
 #[test]
 fn player_tags_match() {
     fn pin(manifest: &DocumentMut, name: &str) -> String {
@@ -304,6 +334,7 @@ fn exported_packs_match_player_baseline() {
     let base_times = chart_times(&plain, 2, 0.0, 0.0);
     let base_audio = PackAudio::load(&plain).unwrap();
     base_audio.check(&baseline.stems["songsterr"]).unwrap();
+    check_buffered_stem_samples(&fixtures, &base_audio);
     let synth_stats = base_audio.stats();
     for (id, frame) in ["lead", "bass", "backing"].into_iter().zip(SHORT_IMPULSES) {
         assert_eq!(

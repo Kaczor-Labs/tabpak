@@ -4,17 +4,20 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::{NonZeroU8, NonZeroU32};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions, well_known::CODEC_ID_VORBIS};
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_VORBIS};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::{FormatOptions, FormatReader, Track, TrackType, probe::Hint, well_known::FORMAT_ID_OGG};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
 use crate::songsterr::http_get;
+
+pub(crate) mod stems;
 
 /// Decoded audio, one buffer per channel.
 pub struct Pcm {
@@ -119,49 +122,82 @@ fn track_params(track: &Track) -> Result<&AudioCodecParameters, String> {
     }
 }
 
+struct PacketDecoder {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    track_id: u32,
+    chunk: Vec<f32>,
+    range: Range<usize>,
+    trimmed_start: bool,
+    has_samples: bool,
+}
+
+impl PacketDecoder {
+    fn new(format: Box<dyn FormatReader>, track: &Track) -> Result<Self, String> {
+        let decoder = codecs().make_audio_decoder(track_params(track)?, &AudioDecoderOptions::default()).map_err(|e| e.to_string())?;
+        Ok(Self {
+            format, decoder, track_id: track.id, chunk: Vec::new(), range: 0..0, trimmed_start: false, has_samples: false,
+        })
+    }
+
+    fn samples(&self) -> &[f32] {
+        &self.chunk[self.range.clone()]
+    }
+
+    fn check_audio(&self) -> Result<(), String> {
+        self.has_samples.then_some(()).ok_or_else(|| "no audio decoded".into())
+    }
+
+    fn next(&mut self, strict: bool) -> Result<Option<(u32, usize)>, String> {
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(Some(p)) => p,
+                Ok(None) => return Ok(None),
+                Err(Error::ResetRequired) if !strict => return Ok(None),
+                Err(_) if !strict && self.has_samples => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
+            if packet.track_id != self.track_id {
+                continue;
+            }
+            let buf = match self.decoder.decode(&packet) {
+                Ok(buf) => buf,
+                Err(Error::DecodeError(_)) if !strict => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            let rate = buf.spec().rate();
+            let count = buf.spec().channels().count();
+            self.chunk.clear();
+            buf.copy_to_vec_interleaved(&mut self.chunk);
+            // The encoder's lead-in and padding are not part of the song.
+            let frames = self.chunk.len() / count.max(1);
+            let lead = (packet.trim_start.get() as usize).min(frames);
+            self.trimmed_start |= lead > 0;
+            let tail = (packet.trim_end.get() as usize).min(frames - lead);
+            self.range = lead * count..(frames - tail) * count;
+            self.has_samples |= !self.range.is_empty();
+            return Ok(Some((rate, count)));
+        }
+    }
+}
+
 fn decode_packets(
-    mut format: Box<dyn FormatReader>,
+    format: Box<dyn FormatReader>,
     track: &Track,
     strict: bool,
     mut consume: impl FnMut(u32, usize, &[f32]) -> Result<(), String>,
 ) -> Result<(u32, usize, bool), String> {
-    let mut decoder = codecs().make_audio_decoder(track_params(track)?, &AudioDecoderOptions::default()).map_err(|e| e.to_string())?;
-    let (mut rate, mut count, mut trimmed_start, mut has_samples) = (0, 0, false, false);
-    let mut chunk = Vec::new();
-    loop {
-        let packet = match format.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(Error::ResetRequired) if !strict => break,
-            Err(_) if !strict && has_samples => break,
-            Err(e) => return Err(e.to_string()),
-        };
-        if packet.track_id != track.id {
-            continue;
-        }
-        match decoder.decode(&packet) {
-            Ok(buf) => {
-                rate = buf.spec().rate();
-                count = buf.spec().channels().count();
-                chunk.clear();
-                buf.copy_to_vec_interleaved(&mut chunk);
-                // the encoder's lead-in and padding are not part of the song
-                let frames = chunk.len() / count.max(1);
-                let lead = (packet.trim_start.get() as usize).min(frames);
-                trimmed_start |= lead > 0;
-                let tail = (packet.trim_end.get() as usize).min(frames - lead);
-                let samples = &chunk[lead * count..(frames - tail) * count];
-                has_samples |= !samples.is_empty();
-                consume(rate, count, samples)?;
-            }
-            Err(Error::DecodeError(_)) if !strict => continue,
-            Err(e) => return Err(e.to_string()),
-        }
+    let mut packets = PacketDecoder::new(format, track)?;
+    let (mut rate, mut count) = (0, 0);
+    while let Some((r, c)) = packets.next(strict)? {
+        (rate, count) = (r, c);
+        consume(rate, count, packets.samples())?;
     }
-    if rate == 0 || count == 0 || !has_samples {
+    if rate == 0 || count == 0 {
         return Err("no audio decoded".into());
     }
-    Ok((rate, count, trimmed_start))
+    packets.check_audio()?;
+    Ok((rate, count, packets.trimmed_start))
 }
 
 fn decode_symphonia(source: Box<dyn MediaSource>, ext: &str) -> Result<Pcm, String> {
@@ -273,16 +309,46 @@ impl Pcm {
 /// read in windows of a millisecond against the loudest one: under 0.2% is silence, and a start counts when
 /// the sound passes 2% within 30 ms. The start of the audio counts as after silence.
 pub fn sound_starts(pcm: &Pcm) -> (Vec<f64>, f64) {
-    let hop = (pcm.rate / 1000).max(1) as usize;
-    let frames = pcm.channels.iter().map(Vec::len).min().unwrap_or(0);
-    let level: Vec<f32> = (0..frames / hop)
-        .map(|w| {
-            let squares: f32 = (w * hop..(w + 1) * hop).map(|i| pcm.channels.iter().map(|c| c[i]).sum::<f32>().powi(2)).sum();
-            (squares / hop as f32).sqrt()
-        })
-        .collect();
+    let mut envelope = Envelope::new(pcm.rate);
+    envelope.push(&pcm.channels);
+    envelope.onsets()
+}
+
+struct Envelope {
+    rate: u32,
+    hop: usize,
+    pending: usize,
+    squares: f32,
+    level: Vec<f32>,
+}
+
+impl Envelope {
+    fn new(rate: u32) -> Self {
+        Self { rate, hop: (rate / 1000).max(1) as usize, pending: 0, squares: 0.0, level: Vec::new() }
+    }
+
+    fn push(&mut self, channels: &[Vec<f32>]) {
+        let frames = channels.iter().map(Vec::len).min().unwrap_or(0);
+        for i in 0..frames {
+            let summed = channels.iter().map(|c| c[i]).sum::<f32>();
+            self.squares += summed.powi(2);
+            self.pending += 1;
+            if self.pending == self.hop {
+                self.level.push((self.squares / self.hop as f32).sqrt());
+                (self.pending, self.squares) = (0, 0.0);
+            }
+        }
+    }
+
+    fn onsets(self) -> (Vec<f64>, f64) {
+        let Self { rate, hop, level, .. } = self;
+        onset_times(rate, hop, &level)
+    }
+}
+
+fn onset_times(rate: u32, hop: usize, level: &[f32]) -> (Vec<f64>, f64) {
     let peak = level.iter().copied().fold(0.0, f32::max);
-    let at = |w: usize| (w * hop) as f64 / pcm.rate as f64;
+    let at = |w: usize| (w * hop) as f64 / rate as f64;
     let (mut starts, mut last, mut silent) = (Vec::new(), 0.0, 400);
     for (w, &now) in level.iter().enumerate() {
         if now < peak * 0.002 || peak == 0.0 {
@@ -571,6 +637,37 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onset_uses_final_peak_and_exact_gap_and_lookahead_windows() {
+        let rate = 8777;
+        let hop = 8;
+        let edge = ENCODE_BLOCK / hop;
+        let mut mono = vec![0.0; (edge + 861) * hop + 7];
+        for (window, level) in [
+            (0, 0.01), (1, 0.015), (2, 0.001), (401, 0.5), (802, 0.5),
+            (edge - 29, 0.01), (edge, 0.5), (edge + 401, 0.01), (edge + 430 - 1, 1.0),
+            (edge + 830, 0.01), (edge + 860, 0.5),
+        ] {
+            mono[window * hop..(window + 1) * hop].fill(level);
+        }
+        mono[(edge + 861) * hop..].fill(200.0);
+        let at = |window: usize| (window * hop) as f64 / f64::from(rate);
+        let expected = (vec![at(802), at(edge - 29), at(edge + 401)], at(edge + 861));
+        let pcm = Pcm { rate, channels: vec![mono] };
+        assert_eq!(sound_starts(&pcm), expected);
+        let mut envelope = Envelope::new(rate);
+        for block in pcm.channels[0].chunks(ENCODE_BLOCK - 3) {
+            envelope.push(&[block.to_vec()]);
+        }
+        assert_eq!(envelope.onsets(), expected);
+    }
+
+    #[test]
+    fn opposite_phase_stereo_has_no_onsets() {
+        let pcm = Pcm { rate: 8000, channels: vec![vec![0.8; 8000], vec![-0.8; 8000]] };
+        assert_eq!(sound_starts(&pcm), (vec![], 0.0));
+    }
 
     #[test]
     fn sound_starts_are_found_after_silence() {

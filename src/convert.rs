@@ -5,7 +5,7 @@ use std::sync::mpsc;
 
 use serde_json::{Value, json};
 
-use crate::audio::{self, Pcm};
+use crate::audio::{self, stems::MixError};
 use crate::chart::{self, Slot};
 use crate::feedpak::{self, CompressionMethod::{Deflated, Stored}, Entry};
 use crate::score::{self, Score, Track};
@@ -345,12 +345,16 @@ fn candidates(song: &Song, wanted: Option<&str>) -> Vec<Video> {
     list
 }
 
-/// Songsterr's sound for every sounding track, decoded; `report` gets 0 to 1.
+fn stem_download_error(error: String) -> String {
+    format!("Songsterr's sound didn't download ({error}). Try again, or use the recording.")
+}
+
+/// Download Songsterr's sound for every sounding track.
 fn songsterr_stems(
     song: &Song,
     get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync),
     report: &mut dyn FnMut(f32),
-) -> Result<Vec<(usize, Pcm)>, String> {
+) -> Result<Vec<(usize, Vec<u8>)>, String> {
     let (Some(id), Some(revision), Some(hash)) = (song.id, song.revision, song.synth.as_deref()) else {
         return Err("Songsterr has no sound of its own for this tab. Use the recording instead.".into());
     };
@@ -362,23 +366,20 @@ fn songsterr_stems(
             scope.spawn(move || {
                 for &track in song.sounding.iter().skip(lane).step_by(4) {
                     let url = format!("https://audio4-1.songsterr.com/{id}/{revision}/{hash}/100/s/{track}.opus");
-                    let pcm = get(&url).and_then(|data| audio::decode_bytes(data, "opus"));
-                    let _ = tx.send((track, pcm));
+                    let _ = tx.send((track, get(&url)));
                 }
             });
         }
         drop(tx);
         let mut stems = Vec::new();
-        for (done, (track, pcm)) in rx.iter().enumerate() {
+        for (done, (track, data)) in rx.iter().enumerate() {
             report((done + 1) as f32 / total.max(1) as f32);
-            match pcm {
-                Ok(pcm) => stems.push((track, pcm)),
-                // a silent track has no stem; a part the player picked must have one
-                Err(e) if song.parts.iter().any(|p| p.index == track) => return Err(format!("Songsterr's sound didn't download ({e}). Try again, or use the recording.")),
+            match data {
+                Ok(data) => stems.push((track, data)),
+                Err(e) if song.parts.iter().any(|p| p.index == track) => return Err(stem_download_error(e)),
                 Err(_) => {}
             }
         }
-        stems.sort_by_key(|(track, _)| *track);
         Ok(stems)
     })
 }
@@ -414,7 +415,7 @@ pub fn convert_with(
     // 1. the audio
     report(Step::Audio, 0.0);
     let mut video: Option<Video> = None;
-    let mut stems: Vec<(usize, Pcm)> = Vec::new();
+    let mut stems = Vec::new();
     let mut recording = None;
     let (label, kind) = match &req.source {
         Source::Songsterr => {
@@ -489,80 +490,55 @@ pub fn convert_with(
     files.push(Entry::bytes("song_timeline.json", Deflated, json_bytes(&chart::timeline(&song.slots, &starts, sections))));
 
     // stems: the recording alone, or each picked part, the rest of the band, and the whole mix
-    let mut to_encode: Vec<(Value, Pcm)> = Vec::new();
     let (mut in_step, mut out_of_step): (Option<(usize, usize)>, bool) = (None, false);
-    if recording.is_none() {
-        let all: Vec<&Pcm> = stems.iter().map(|(_, pcm)| pcm).collect();
-        let mut full = audio::mix(&all).ok_or("Songsterr's sound came back empty. Try again, or use the recording.")?;
-        let gain = if full.peak() > 0.98 { 0.98 / full.peak() } else { 1.0 };
-        full.scale(gain);
-        let backing: Vec<&Pcm> = stems.iter().filter(|(track, _)| !part_stems.iter().any(|(index, ..)| index == track)).map(|(_, pcm)| pcm).collect();
-        let backing = audio::mix(&backing).map(|mut pcm| {
-            pcm.scale(gain);
-            pcm
-        });
-        for (index, id, name, kind, times) in &part_stems {
-            let Some(at) = stems.iter().position(|(track, _)| track == index) else { continue };
-            let mut pcm = stems.swap_remove(at).1;
-            // the check: this part's notes against its own sound
-            let (places, last_sound) = audio::sound_starts(&pcm);
-            let places: Vec<f64> = places.iter().map(|t| t + req.offset).collect();
-            let hits = notes_at(&places, times);
-            if apart(places.len(), hits, times.last().copied(), last_sound + req.offset) {
-                let found = if places.len() > hits { format!("notes line up at {hits} of {} checked places", places.len()) } else { "its last note comes after the sound ends".to_string() };
-                notes.insert(0, format!("{name} is out of step with Songsterr's sound: {found}. Use the recording for this song."));
-                out_of_step = true;
-            }
-            in_step = Some((in_step.map_or(0, |(h, _)| h) + hits, in_step.map_or(0, |(_, p)| p) + places.len()));
-            pcm.scale(gain);
-            // quickRS finds a part's own stem by "bass" or "guitar" in its id and name
-            let word = kind.label();
-            let shown = if name.to_lowercase().contains(word) { name.clone() } else { format!("{name} ({word})") };
-            to_encode.push((json!({"id": id, "file": format!("stems/{id}.ogg"), "default": true, "name": shown}), pcm));
-        }
-        if let Some(pcm) = backing {
-            to_encode.push((json!({"id": "backing", "file": "stems/backing.ogg", "default": true, "name": "Rest of the band"}), pcm));
-        }
-        to_encode.push((json!({"id": "full", "file": "stems/full.ogg", "default": false, "name": "Full mix"}), full));
-    }
-    let seconds = recording.as_ref().map_or_else(
-        || to_encode.iter().map(|(_, pcm)| pcm.seconds()).fold(0.0, f64::max),
-        |audio| audio.seconds,
-    );
-    let total = to_encode.len();
-    let encoded: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel();
-        let handles: Vec<_> = to_encode
-            .iter()
-            .map(|(_, pcm)| {
-                let tx = tx.clone();
-                scope.spawn(move || {
-                    let out = audio::encode_ogg(pcm);
-                    let _ = tx.send(());
-                    out
-                })
-            })
-            .collect();
-        drop(tx);
-        for (done, ()) in rx.iter().enumerate() {
-            report(Step::Pack, (done + 1) as f32 / total as f32);
-        }
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("the encoder stopped".into()))).collect()
-    });
     let mut stem_entries = Vec::new();
-    for ((entry, _), data) in to_encode.iter().zip(encoded) {
-        let data = data.map_err(|e| format!("The audio didn't encode ({e})."))?;
-        files.push(Entry::bytes(entry["file"].as_str().unwrap_or_default(), Stored, data));
-        stem_entries.push(entry.clone());
-    }
-    if let Some(audio) = recording {
+    let seconds = if let Some(audio) = recording {
         let name = "stems/full.ogg";
         stem_entries.push(json!({"id": "full", "file": name, "default": true}));
         files.push(Entry::writer(name, Stored, move |out| {
             std::io::copy(&mut audio.file.reopen()?, out)?;
             Ok(())
         }));
-    }
+        audio.seconds
+    } else {
+        let picked: Vec<_> = part_stems.iter().map(|(index, ..)| *index).collect();
+        let mut mix = audio::stems::mix(stems, |index| song.parts.iter().any(|p| p.index == index), &picked)
+            .map_err(|error| match error {
+                MixError::Decode(error) => stem_download_error(error),
+                MixError::Rates(rates) => {
+                    let rates = rates.iter().map(|rate| format!("{rate} Hz")).collect::<Vec<_>>().join(", ");
+                    format!("Songsterr's stems use different sample rates ({rates}). Use the recording instead.")
+                }
+                MixError::Empty => "Songsterr's sound came back empty. Try again, or use the recording.".into(),
+                MixError::Encode(error) => format!("The audio didn't encode ({error})."),
+            })?;
+        let mut add_stem = |id: &str, name: &str, default: bool, data| {
+            let path = format!("stems/{id}.ogg");
+            stem_entries.push(json!({"id": id, "file": path, "default": default, "name": name}));
+            files.push(Entry::bytes(path, Stored, data));
+        };
+        for (index, id, name, kind, times) in &part_stems {
+            let Some(audio) = mix.parts.remove(index) else { continue };
+            // the check: this part's notes against its own sound
+            let places: Vec<f64> = audio.starts.into_iter().map(|t| t + req.offset).collect();
+            let hits = notes_at(&places, times);
+            if apart(places.len(), hits, times.last().copied(), audio.last_sound + req.offset) {
+                let found = if places.len() > hits { format!("notes line up at {hits} of {} checked places", places.len()) } else { "its last note comes after the sound ends".to_string() };
+                notes.insert(0, format!("{name} is out of step with Songsterr's sound: {found}. Use the recording for this song."));
+                out_of_step = true;
+            }
+            in_step = Some((in_step.map_or(0, |(h, _)| h) + hits, in_step.map_or(0, |(_, p)| p) + places.len()));
+            // quickRS finds a part's own stem by "bass" or "guitar" in its id and name
+            let word = kind.label();
+            let shown = if name.to_lowercase().contains(word) { name.clone() } else { format!("{name} ({word})") };
+            add_stem(id, &shown, true, audio.ogg);
+        }
+        if let Some(backing) = mix.backing {
+            add_stem("backing", "Rest of the band", true, backing);
+        }
+        add_stem("full", "Full mix", false, mix.full);
+        mix.seconds
+    };
 
     let mut manifest = json!({
         "feedpak_version": feedpak::VERSION,
@@ -638,6 +614,162 @@ pub fn quickrs_add(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::Pcm;
+    use std::io::Read;
+
+    fn wav(rate: u32, channels: &[Vec<f32>]) -> Vec<u8> {
+        let count = channels.len() as u16;
+        let bytes = (channels[0].len() * usize::from(count) * 4) as u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(3u16.to_le_bytes());
+        wav.extend(count.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * u32::from(count) * 4).to_le_bytes());
+        wav.extend((count * 4).to_le_bytes());
+        wav.extend(32u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(bytes.to_le_bytes());
+        for i in 0..channels[0].len() {
+            for channel in channels {
+                wav.extend(channel[i].to_le_bytes());
+            }
+        }
+        wav
+    }
+
+    fn stem_fixture(
+        dir: &Path,
+        stems: &[Result<Vec<u8>, String>],
+        picked: Vec<usize>,
+        offset: f64,
+    ) -> Result<Done, String> {
+        let fixture: Value = serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
+        let mut meta = fixture["meta"].clone();
+        let listed = meta["tracks"].as_array_mut().unwrap();
+        listed.resize(stems.len(), json!({"instrumentId": 0}));
+        let song = song_from(&meta, fixture["tracks"].as_array().unwrap().clone(), Vec::new()).unwrap();
+        convert_with(&song, &Request { parts: picked, source: Source::Songsterr, out_dir: dir.into(), offset }, &|url| {
+            let index: usize = url.rsplit('/').next().unwrap().strip_suffix(".opus").unwrap().parse().unwrap();
+            stems[index].clone()
+        }, &mut |_, _| {})
+    }
+
+    fn assert_stem(path: &Path, id: &str, rate: u32, channels: Vec<Vec<f32>>) {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let mut data = Vec::new();
+        zip.by_name(&format!("stems/{id}.ogg")).unwrap().read_to_end(&mut data).unwrap();
+        let actual = audio::decode_bytes(data, "ogg").unwrap();
+        let expected = audio::decode_bytes(audio::encode_ogg(&Pcm { rate, channels }).unwrap(), "ogg").unwrap();
+        assert_eq!(actual.rate, rate);
+        assert_eq!(actual.channels.len(), expected.channels.len(), "{id} channels");
+        for (a, b) in actual.channels.iter().zip(&expected.channels) {
+            assert_eq!(a.len(), b.len(), "{id} frames");
+            assert!(a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()), "{id} samples differ");
+        }
+    }
+
+    #[test]
+    fn rejects_mixed_stem_rates() {
+        let dir = tempfile::tempdir().unwrap();
+        let stems = [Ok(wav(8000, &[vec![0.4; 8000]])), Ok(wav(16000, &[vec![0.3; 16000]]))];
+        let error = stem_fixture(dir.path(), &stems, vec![0], 0.0).unwrap_err();
+        assert!(error.contains("8000") && error.contains("16000"), "{error}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn backing_can_peak_above_one_with_unity_gain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tone = vec![0.0; 8000];
+        tone[4000] = 0.9;
+        let negative: Vec<_> = tone.iter().map(|x| -*x).collect();
+        let stems = [
+            Ok(wav(8000, std::slice::from_ref(&negative))),
+            Ok(wav(8000, std::slice::from_ref(&tone))),
+            Ok(wav(8000, std::slice::from_ref(&tone))),
+        ];
+        let done = stem_fixture(dir.path(), &stems, vec![0], 0.0).unwrap();
+        let backing: Vec<_> = tone.iter().map(|x| x + x).collect();
+        assert_eq!(backing[4000], 1.8);
+        assert_stem(&done.path, "backing", 8000, vec![backing.clone(), backing]);
+        assert_stem(&done.path, "full", 8000, vec![tone.clone(), tone]);
+        assert_stem(&done.path, "lead", 8000, vec![negative]);
+    }
+
+    #[test]
+    fn late_full_peak_sets_gain_for_every_stem_and_keeps_each_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lead = vec![0.0; 67_100];
+        lead[4000] = 0.4;
+        lead[66_000] = 0.9;
+        lead[67_000] = 0.3;
+        let mut backing = vec![0.0; 66_500];
+        backing[8000] = 0.4;
+        backing[66_000] = 0.9;
+        let stems = [Ok(wav(8000, &[lead.clone()])), Ok(wav(8000, &[backing.clone()]))];
+        let done = stem_fixture(dir.path(), &stems, vec![0], 0.0).unwrap();
+        assert_eq!(done.seconds, 67_100.0 / 8000.0);
+        let gain = 0.98 / 1.8;
+        let full: Vec<_> = lead.iter().enumerate().map(|(i, x)| (x + backing.get(i).unwrap_or(&0.0)) * gain).collect();
+        lead.iter_mut().for_each(|x| *x *= gain);
+        backing.iter_mut().for_each(|x| *x *= gain);
+        assert_stem(&done.path, "lead", 8000, vec![lead]);
+        assert_stem(&done.path, "backing", 8000, vec![backing.clone(), backing]);
+        assert_stem(&done.path, "full", 8000, vec![full.clone(), full]);
+    }
+
+    #[test]
+    fn sums_sorted_tracks_for_full_and_backing_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let impulse = |value| {
+            let mut channel = vec![0.0; 8000];
+            channel[4000] = value;
+            channel
+        };
+        let huge = 2.0_f32.powi(24);
+        let stems = [huge, 0.9, -huge, 0.4].map(|value| Ok(wav(8000, &[impulse(value)])));
+        let done = stem_fixture(dir.path(), &stems, vec![0], 0.0).unwrap();
+        let full = impulse(0.4);
+        let backing = impulse((0.9 - huge) + 0.4);
+        assert_stem(&done.path, "full", 8000, vec![full.clone(), full]);
+        assert_stem(&done.path, "backing", 8000, vec![backing.clone(), backing]);
+    }
+
+    #[test]
+    fn sync_check_shifts_the_notes_and_the_sound_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tone = vec![0.0; 16_000];
+        for frame in [4000, 8000, 13_336] {
+            tone[frame] = 0.8;
+        }
+        let stems = [Ok(wav(8000, &[tone.clone()])), Ok(wav(8000, &[tone]))];
+        for offset in [0.0, -0.25, 0.25] {
+            let done = stem_fixture(dir.path(), &stems, vec![0], offset).unwrap();
+            assert_eq!(done.in_step, Some((3, 3)), "offset {offset}");
+            assert!(!done.out_of_step, "offset {offset}: {:?}", done.notes);
+        }
+    }
+
+    #[test]
+    fn failed_listed_stem_is_fatal_even_unpicked_and_other_failures_are_ignored() {
+        let valid = Ok(wav(8000, &[vec![0.5; 8000]]));
+        for failure in [Err("synthetic fetch failure".into()), Ok(b"invalid audio".to_vec())] {
+            let dir = tempfile::tempdir().unwrap();
+            let stems = [valid.clone(), failure.clone()];
+            for picked in [vec![0], vec![0, 1]] {
+                let error = stem_fixture(dir.path(), &stems, picked, 0.0).unwrap_err();
+                assert!(error.contains("sound didn't download"), "{error}");
+            }
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            let stems = [valid.clone(), valid.clone(), failure];
+            let done = stem_fixture(dir.path(), &stems, vec![0, 1], 0.0).unwrap();
+            let zip = zip::ZipArchive::new(std::fs::File::open(done.path).unwrap()).unwrap();
+            assert!(zip.index_for_name("stems/backing.ogg").is_none());
+        }
+    }
 
     #[test]
     fn online_import_reuses_connections_and_handles_errors() {
