@@ -74,8 +74,8 @@ pub fn quickrs_theme() -> ThemeName {
 enum Msg {
     Hits(u64, Result<Vec<SearchHit>, String>),
     Song(u64, Result<(Song, Option<Vec<u8>>), String>),
-    Step(Step, f32),
-    Done(Box<Result<Done, String>>),
+    Step(u64, Step, f32),
+    Done(u64, Box<Result<Done, String>>),
     Saved(Vec<Saved>),
 }
 
@@ -123,6 +123,8 @@ pub struct App {
     quickrs_knows: Option<bool>,
     /// Only the newest search or load may answer.
     ticket: u64,
+    /// Only the newest conversion may answer: a song loaded meanwhile leaves the one before behind.
+    job_ticket: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -285,6 +287,7 @@ impl App {
             saved: Vec::new(),
             covers: HashMap::new(),
             ticket: 0,
+            job_ticket: 0,
             tx,
             rx,
         }
@@ -308,7 +311,7 @@ impl App {
         }
         self.stage = Stage::Song(Box::new(Loaded { song, picked, cover_jpeg: cover, cover: None }));
         self.parts_scroll = 0.0;
-        self.job = Job::Idle;
+        self.drop_job();
     }
 
     pub fn show_hits(&mut self, hits: Vec<SearchHit>) {
@@ -340,10 +343,21 @@ impl App {
         self.prefs.sound = sound.min(SOUNDS.len() - 1);
     }
 
+    fn begin_job(&mut self) -> u64 {
+        self.job_ticket += 1;
+        self.job = Job::Running(Step::Audio, 0.0);
+        self.job_ticket
+    }
+
+    fn drop_job(&mut self) {
+        self.job_ticket += 1;
+        self.job = Job::Idle;
+    }
+
     fn load(&mut self, ctx: &egui::Context, song_id: u64) {
         self.ticket += 1;
         self.stage = Stage::Loading;
-        self.job = Job::Idle;
+        self.drop_job();
         let (tx, ticket, ctx) = (self.tx.clone(), self.ticket, ctx.clone());
         std::thread::spawn(move || {
             let found = convert::load_song(song_id).map(|song| {
@@ -392,15 +406,16 @@ impl App {
         let parts = loaded.song.parts.iter().zip(&loaded.picked).filter(|(_, on)| **on).map(|(p, _)| p.index).collect();
         let offset = self.offset_ms.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0) / 1000.0;
         let req = Request { parts, source, out_dir: self.prefs.songs_dir.clone(), offset };
-        self.job = Job::Running(Step::Audio, 0.0);
+        let song = loaded.song.clone();
+        let ticket = self.begin_job();
         self.prefs.save();
-        let (tx, song, ctx) = (self.tx.clone(), loaded.song.clone(), ctx.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let done = convert::convert(&song, &req, &mut |step, fraction| {
-                let _ = tx.send(Msg::Step(step, fraction));
+                let _ = tx.send(Msg::Step(ticket, step, fraction));
                 ctx.request_repaint();
             });
-            let _ = tx.send(Msg::Done(Box::new(done)));
+            let _ = tx.send(Msg::Done(ticket, Box::new(done)));
             ctx.request_repaint();
         });
     }
@@ -426,16 +441,18 @@ impl App {
                     Err(e) => self.stage = Stage::Failed(e),
                 },
                 Msg::Hits(..) | Msg::Song(..) => {}
-                Msg::Step(step, fraction) => {
-                    if let Job::Running(..) = self.job {
+                Msg::Step(ticket, step, fraction) => {
+                    if ticket == self.job_ticket && matches!(self.job, Job::Running(..)) {
                         self.job = Job::Running(step, fraction);
                     }
                 }
-                Msg::Done(done) => {
-                    self.job = match *done {
-                        Ok(done) => Job::Done(Box::new(done)),
-                        Err(e) => Job::Failed(e),
-                    };
+                Msg::Done(ticket, done) => {
+                    if ticket == self.job_ticket {
+                        self.job = match *done {
+                            Ok(done) => Job::Done(Box::new(done)),
+                            Err(e) => Job::Failed(e),
+                        };
+                    }
                     self.refresh_saved(ctx);
                 }
                 Msg::Saved(saved) => {
@@ -975,5 +992,27 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let c = t().base;
         [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_conversion_left_behind_does_not_answer_for_the_next_one() {
+        let songs_dir = std::env::temp_dir().join(format!("tabpak-test-{}-no-songs", std::process::id()));
+        let mut app = App::new(Prefs { songs_dir, sound: 0 });
+        let ctx = egui::Context::default();
+        let first = app.begin_job();
+        app.drop_job(); // another song loads while the first still converts
+        let second = app.begin_job();
+        app.tx.send(Msg::Step(first, Step::Pack, 0.5)).unwrap();
+        app.tx.send(Msg::Done(first, Box::new(Err("first".into())))).unwrap();
+        app.take_messages(&ctx);
+        assert!(matches!(app.job, Job::Running(Step::Audio, _)));
+        app.tx.send(Msg::Done(second, Box::new(Err("second".into())))).unwrap();
+        app.take_messages(&ctx);
+        assert!(matches!(&app.job, Job::Failed(e) if e == "second"));
     }
 }

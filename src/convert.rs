@@ -71,7 +71,6 @@ pub struct Song {
 }
 
 impl Song {
-    /// Songsterr can play this tab with its own sound.
     /// How long the song runs, and whether that is the recording's time (else it is the tab's own tempo).
     pub fn length(&self) -> (f64, bool) {
         let nominal: Vec<f64> = self.slots.iter().map(|s| s.seconds).collect();
@@ -81,6 +80,7 @@ impl Song {
         }
     }
 
+    /// Songsterr can play this tab with its own sound.
     pub fn has_songsterr_sound(&self) -> bool {
         self.synth.is_some()
     }
