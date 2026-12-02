@@ -158,11 +158,6 @@ fn offline_score_converts_and_appears_in_saved_songs() {
             json!("0.125"),
             "Every sync time must be a finite number",
         ),
-        (
-            "/sync",
-            json!([0.125]),
-            "1 sync times for 4 played measures",
-        ),
     ] {
         let mut document: Value = serde_json::from_str(fixture).unwrap();
         *document.pointer_mut(field).unwrap() = value;
@@ -170,6 +165,14 @@ fn offline_score_converts_and_appears_in_saved_songs() {
         let error = run(&args).unwrap_err();
         assert!(error.contains(message), "{error}");
     }
+
+    let mut document: Value = serde_json::from_str(fixture).unwrap();
+    document["sync"] = json!([0.125]);
+    fs::write(&score, document.to_string()).unwrap();
+    assert_eq!(
+        run(&args).unwrap_err(),
+        "The score has 1 sync times for 4 played measures. Give each played measure one time."
+    );
 
     File::create(&score)
         .unwrap()

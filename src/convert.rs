@@ -168,7 +168,7 @@ pub(crate) fn load_song_with(
 
 pub(crate) fn load_score(path: &Path) -> Result<Song, String> {
     let score = Score::read(path)?;
-    song_from_document(score, None, Vec::new()).map_err(|e| format!("{e} Check the score file and try again."))
+    song_from_document(score, None, Vec::new())
 }
 
 /// Assemble a song from its metadata, fretted tracks in metadata order, and synced videos.
@@ -190,7 +190,11 @@ pub fn song_from(meta: &Value, tracks: Vec<Value>, videos: Vec<Value>) -> Result
 }
 
 fn song_from_document(score: Score, meta: Option<&Value>, videos: Vec<Value>) -> Result<Song, String> {
-    let first = score.tracks.first().ok_or("This tab has no guitar or bass part to convert.")?;
+    let first = score.tracks.first().ok_or(if meta.is_none() {
+        "The score has no guitar or bass part to convert. Add a guitar or bass track."
+    } else {
+        "This tab has no guitar or bass part to convert."
+    })?;
     let order = chart::unroll(&first.data);
     if let Some(points) = &score.sync
         && points.len() != order.len()
@@ -225,7 +229,11 @@ fn song_from_document(score: Score, meta: Option<&Value>, videos: Vec<Value>) ->
         });
     }
     if parts.is_empty() {
-        return Err("The guitar and bass parts of this tab are empty.".into());
+        return Err(if meta.is_none() {
+            "The guitar and bass parts of this score have no playable notes. Check the notes in the played measures."
+        } else {
+            "The guitar and bass parts of this tab are empty."
+        }.into());
     }
 
     let videos = videos

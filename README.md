@@ -62,6 +62,8 @@ tabpak info https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s455
 tabpak convert https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s455118 --only bass --audio songsterr
 ```
 
+To convert a local score without the network, run `tabpak convert <score.json> --audio <file>`.
+
 `tabpak convert` takes:
 
 | Flag | Meaning |
@@ -77,6 +79,7 @@ tabpak convert https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s
 | Path | What it holds |
 | --- | --- |
 | `src/songsterr.rs` | Songsterr's pages and files: search, a song's parts, tab data, synced videos. |
+| `src/score.rs` | Reads and checks local score files. |
 | `src/chart.rs` | Tab to chart: repeats unrolled, notes and techniques, note times from the tab's tempo as Songsterr's player counts them, measure times from the sync points. |
 | `src/audio.rs` | Sound in and out: yt-dlp download, decoding (AAC, Opus, MP3, FLAC, WAV, Ogg), mixing, Ogg Vorbis encoding, covers. |
 | `src/feedpak.rs` | The feedpak file: manifest, zip, and reading back the songs already made. |
