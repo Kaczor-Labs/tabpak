@@ -13,9 +13,9 @@ use qrs_ui::theme::{self, ThemeName, t};
 use qrs_ui::widgets::{self, ButtonStyle, Segmented};
 use serde_json::{Value, json};
 
-use crate::convert::{self, Done, Kind, Request, Song, Source, Step};
-use crate::feedpak::{self, Saved};
-use crate::songsterr::{self, SearchHit};
+use tabpak::convert::{self, Done, Kind, Request, Song, Source, Step};
+use tabpak::feedpak::{self, Saved};
+use tabpak::songsterr::{self, SearchHit};
 
 pub const SIZE: [f32; 2] = [1180.0, 760.0];
 pub const MIN_SIZE: [f32; 2] = [1040.0, 700.0];
@@ -282,7 +282,7 @@ impl App {
             file: None,
             offset_ms: String::new(),
             parts_scroll: 0.0,
-            has_ytdlp: crate::audio::find_tool("yt-dlp").is_some(),
+            has_ytdlp: tabpak::audio::find_tool("yt-dlp").is_some(),
             logo: None,
             saved: Vec::new(),
             covers: HashMap::new(),
@@ -361,7 +361,7 @@ impl App {
         let (tx, ticket, ctx) = (self.tx.clone(), self.ticket, ctx.clone());
         std::thread::spawn(move || {
             let found = convert::load_song(song_id).map(|song| {
-                let cover = song.videos.iter().take(3).find_map(|v| crate::audio::cover(&v.id));
+                let cover = song.videos.iter().take(3).find_map(|v| tabpak::audio::cover(&v.id));
                 (song, cover)
             });
             let _ = tx.send(Msg::Song(ticket, found));
@@ -879,7 +879,7 @@ impl App {
         let mark = Rect::from_min_size(pos2(x, side.min.y + 20.0), vec2(44.0, 44.0));
         if self.logo.is_none() {
             // the icon's plate without the margin macOS wants around it
-            let plate = image::load_from_memory(include_bytes!("../assets/icon.png")).ok().map(|i| i.crop_imm(100, 100, 824, 824).resize(176, 176, image::imageops::FilterType::Lanczos3).to_rgba8());
+            let plate = image::load_from_memory(include_bytes!("../../assets/icon.png")).ok().map(|i| i.crop_imm(100, 100, 824, 824).resize(176, 176, image::imageops::FilterType::Lanczos3).to_rgba8());
             self.logo = plate.map(|i| ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw()), egui::TextureOptions::LINEAR));
         }
         if let Some(logo) = &self.logo {

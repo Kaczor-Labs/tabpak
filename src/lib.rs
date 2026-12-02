@@ -6,4 +6,3 @@ pub mod cli;
 pub mod convert;
 pub mod feedpak;
 pub mod songsterr;
-pub mod ui;

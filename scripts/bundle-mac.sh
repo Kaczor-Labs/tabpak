@@ -2,12 +2,12 @@
 # Build Tabpak.app into dist/. Pass a folder (for example /Applications) to copy it there too.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release
+cargo build --release -p tabpak-desktop
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 app=dist/Tabpak.app
 rm -rf "$app" dist/icon.iconset
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist/icon.iconset
-cp target/release/tabpak "$app/Contents/MacOS/tabpak"
+cp target/release/tabpak-desktop "$app/Contents/MacOS/tabpak"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" assets/icon.png --out "dist/icon.iconset/icon_${size}x${size}.png" >/dev/null
   sips -z "$((size * 2))" "$((size * 2))" assets/icon.png --out "dist/icon.iconset/icon_${size}x${size}@2x.png" >/dev/null

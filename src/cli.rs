@@ -6,7 +6,7 @@ use crate::convert::{self, Kind, Request, Source, Step};
 use crate::songsterr;
 
 pub const USAGE: &str = "\
-tabpak                       open the window
+tabpak-desktop               open the window
 tabpak info <link or id>     list the song's parts
 tabpak search <words>        find songs on Songsterr
 tabpak convert <link or id>  write the feedpak
