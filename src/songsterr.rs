@@ -2,6 +2,7 @@
 //! keeps for YouTube videos of the song.
 
 use std::io::Read;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -20,12 +21,16 @@ pub fn is_guitar_program(program: i64) -> bool {
 }
 
 pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(120)))
-        .user_agent("Mozilla/5.0")
-        .build()
-        .into();
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(120)))
+            .user_agent("Mozilla/5.0")
+            .max_idle_connections_per_host(4)
+            .build()
+            .into()
+    });
     let resp = agent.get(url).call().map_err(|e| match e {
         ureq::Error::StatusCode(404) => "not found".to_string(),
         e => e.to_string(),
@@ -38,10 +43,16 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
     if data.starts_with(&[0x1f, 0x8b]) {
+        let mut decoder = flate2::read::GzDecoder::new(&data[..]);
         let mut plain = Vec::new();
-        flate2::read::GzDecoder::new(&data[..])
+        decoder
+            .by_ref()
+            .take(MAX_BODY)
             .read_to_end(&mut plain)
             .map_err(|e| e.to_string())?;
+        if plain.len() as u64 == MAX_BODY && decoder.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+            return Err(ureq::Error::BodyExceedsLimit(MAX_BODY).to_string());
+        }
         return Ok(plain);
     }
     Ok(data)
