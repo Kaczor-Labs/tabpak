@@ -32,10 +32,10 @@ You need:
 - [quickRS](https://github.com/arpan2711/quickRS-player), to play the songs.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) on your `PATH`, only for the Recording sound (`brew install yt-dlp`). Songsterr sound and My file work without it.
 
-Run it from a checkout:
+Run the window from a checkout:
 
 ```sh
-cargo run --release
+cargo run --release -p tabpak-desktop
 ```
 
 On a Mac, build the app and put it in Applications:
@@ -54,7 +54,7 @@ In the window:
 2. Pick the sound and switch your parts on or off.
 3. Press Convert (`Ctrl Enter`). The song lands in your songs folder; "Play in quickRS" opens quickRS.
 
-From a terminal, the same binary takes commands:
+From a terminal, `tabpak` does the same without the window (`cargo build --release` puts it in `target/release`):
 
 ```sh
 tabpak search master of puppets
@@ -81,10 +81,12 @@ tabpak convert https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s
 | `src/audio.rs` | Sound in and out: yt-dlp download, decoding (AAC, Opus, MP3, FLAC, WAV, Ogg), mixing, Ogg Vorbis encoding, covers. |
 | `src/feedpak.rs` | The feedpak file: manifest, zip, and reading back the songs already made. |
 | `src/convert.rs` | One conversion from start to end, the check of notes against Songsterr's sound, and quickRS's song folders. |
-| `src/ui.rs` | The window. |
-| `src/cli.rs` | The terminal commands. |
-| `examples/shots.rs` | Draws every state of the window to PNG files without opening a window. |
-| `tests/window.rs` | Draws the window's offline states headless. |
+| `src/cli.rs`, `src/main.rs` | The terminal commands and the `tabpak` program that runs them. |
+| `desktop/` | The window, as the package `tabpak-desktop`, so `tabpak` builds without it. |
+| `desktop/src/ui.rs` | The window. |
+| `desktop/examples/shots.rs` | Draws every state of the window to PNG files without opening a window. |
+| `desktop/tests/window.rs` | Draws the window's offline states headless. |
+| `tests/deps.rs` | Holds `tabpak` free of the crates only the window needs. |
 | `tests/golden.rs`, `tests/golden/timing.jsonl` | Made-up tabs with the times Songsterr's player gives them, and the test that holds the converter to them. |
 | `AGENTS.md` | Rules for people and coding agents who change the code. |
 | `scripts/bundle-mac.sh` | Builds `Tabpak.app`. |
@@ -93,9 +95,10 @@ tabpak convert https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s
 ## Develop and test
 
 ```sh
-cargo nextest run            # unit tests and the headless window test; settings in .config/nextest.toml
-cargo clippy --all-targets
-cargo run --example shots -- shots ~/quickRS-songs   # every window state as a PNG in shots/ (needs the network)
+cargo nextest run --workspace   # unit tests and the headless window test; settings in .config/nextest.toml
+cargo nextest run               # the same without the window
+cargo clippy --workspace --all-targets
+cargo run -p tabpak-desktop --example shots -- shots ~/quickRS-songs   # every window state as a PNG in shots/ (needs the network)
 ```
 
 To check converted songs with quickRS's own checker on a Mac:

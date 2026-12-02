@@ -3619,6 +3619,22 @@ dependencies = [
 name = "tabpak"
 version = "0.1.0"
 dependencies = [
+ "fastframe-dirs",
+ "fastframe-file",
+ "flate2",
+ "image",
+ "serde_json",
+ "symphonia",
+ "symphonia-opus",
+ "ureq",
+ "vorbis_rs",
+ "zip",
+]
+
+[[package]]
+name = "tabpak-desktop"
+version = "0.1.0"
+dependencies = [
  "arboard",
  "eframe",
  "egui",
@@ -3626,16 +3642,11 @@ dependencies = [
  "fastframe-dirs",
  "fastframe-file",
  "fastframe-graphics",
- "flate2",
  "image",
  "qrs-ui",
  "rfd",
  "serde_json",
- "symphonia",
- "symphonia-opus",
- "ureq",
- "vorbis_rs",
- "zip",
+ "tabpak",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 //! The window draws its states without the network: a first frame that installs the look, then the stage.
 
 use egui_kittest::Harness;
-use tabpak::ui::{App, Prefs, SIZE};
+use tabpak_desktop::ui::{App, Prefs, SIZE};
 
 fn frame(harness: &mut Harness<'_, App>) -> image::RgbaImage {
     for _ in 0..3 {

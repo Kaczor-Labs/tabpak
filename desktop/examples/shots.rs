@@ -1,4 +1,4 @@
-//! Draws the window's states off screen and saves each as a PNG: `cargo run --example shots -- <out folder>
+//! Draws the window's states off screen and saves each as a PNG: `cargo run -p tabpak-desktop --example shots -- <out folder>
 //! [songs folder]`. Reads real songs from Songsterr, so it needs the network. Each state is drawn by a run of
 //! its own (`... <out folder> <songs folder> <state>`), because the look keeps its textures per process.
 
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use tabpak::convert::{self, Done, Kind, Step};
-use tabpak::ui::{App, Prefs, SIZE};
+use tabpak_desktop::ui::{App, Prefs, SIZE};
 use tabpak::{audio, feedpak, songsterr};
 
 fn shoot(out: &Path, name: &str, app: &mut App) {
