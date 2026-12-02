@@ -634,8 +634,8 @@ impl App {
 
         // the song
         let art = Rect::from_min_size(r.min, vec2(132.0, 132.0));
-        if let Some(jpeg) = loaded.cover_jpeg.take() {
-            loaded.cover = texture(&ctx, &format!("song-{}", loaded.song.id), &jpeg);
+        if let (Some(jpeg), Some(id)) = (loaded.cover_jpeg.take(), loaded.song.id) {
+            loaded.cover = texture(&ctx, &format!("song-{id}"), &jpeg);
         }
         let song = &loaded.song;
         paint::art(p, loaded.cover.as_ref().map(|c| c.id()), art, 20.0, true);
@@ -933,7 +933,7 @@ impl App {
             para(p, "Songs you convert show here, newest first.", pos2(x, top + 28.0), 12.0, th.caption, w);
         }
         let mut again = None;
-        let on_stage = if let Stage::Song(loaded) = &self.stage { Some(loaded.song.id) } else { None };
+        let on_stage = if let Stage::Song(loaded) = &self.stage { loaded.song.id } else { None };
         for (i, s) in self.saved.iter().take(rows).enumerate() {
             let row = Rect::from_min_size(pos2(side.min.x + 10.0, top + 24.0 + i as f32 * row_h), vec2(side.width() - 20.0, row_h));
             let resp = widgets::interact(ui, row, ("saved", i), Sense::click());

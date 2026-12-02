@@ -59,7 +59,11 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn get_json(url: &str) -> Result<Value, String> {
-    serde_json::from_slice(&http_get(url)?).map_err(|e| e.to_string())
+    get_json_with(url, &http_get)
+}
+
+fn get_json_with(url: &str, get: &impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Value, String> {
+    serde_json::from_slice(&get(url)?).map_err(|e| e.to_string())
 }
 
 /// The song id in a Songsterr link (`...-tab-s403656`, `...-s403656t4`) or a bare number.
@@ -136,18 +140,30 @@ pub fn search(pattern: &str) -> Result<Vec<SearchHit>, String> {
 }
 
 pub fn meta(song_id: u64) -> Result<Value, String> {
-    get_json(&format!("{API}/meta/{song_id}"))
+    meta_with(song_id, &http_get)
+}
+
+pub(crate) fn meta_with(song_id: u64, get: &impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Value, String> {
+    get_json_with(&format!("{API}/meta/{song_id}"), get)
 }
 
 pub fn track(meta: &Value, index: usize) -> Result<Value, String> {
+    track_with(meta, index, &http_get)
+}
+
+pub(crate) fn track_with(meta: &Value, index: usize, get: &impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Value, String> {
     let (song, rev, image) = (&meta["songId"], &meta["revisionId"], meta["image"].as_str().unwrap_or(""));
-    get_json(&format!("{TAB_CDN}/{song}/{rev}/{image}/{index}.json"))
+    get_json_with(&format!("{TAB_CDN}/{song}/{rev}/{image}/{index}.json"), get)
 }
 
 /// The videos Songsterr has synced to this revision, each with one time per played measure.
 pub fn videos(meta: &Value) -> Result<Vec<Value>, String> {
+    videos_with(meta, &http_get)
+}
+
+pub(crate) fn videos_with(meta: &Value, get: &impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<Value>, String> {
     let (song, rev) = (&meta["songId"], &meta["revisionId"]);
-    let list = get_json(&format!("{API}/video-points/{song}/{rev}/list"))?;
+    let list = get_json_with(&format!("{API}/video-points/{song}/{rev}/list"), get)?;
     Ok(list.as_array().cloned().unwrap_or_default())
 }
 
