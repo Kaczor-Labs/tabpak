@@ -129,6 +129,8 @@ fn part_names(meta: &Value, picked: &[usize]) -> Vec<String> {
 fn offline(e: String) -> String {
     if e == "not found" {
         "Songsterr has no tab at this link. Check the link and try again.".into()
+    } else if e == "http status: 403" {
+        "Songsterr denied access (403). Open the tab on Songsterr to check access.".into()
     } else {
         format!("Songsterr didn't answer ({e}). Check the connection and try again.")
     }
@@ -571,6 +573,87 @@ pub fn quickrs_add(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_import_reuses_connections_and_handles_errors() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::{self, BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let gzip = |size| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            io::copy(&mut io::repeat(b'x').take(size), &mut encoder).unwrap();
+            encoder.finish().unwrap()
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let small = gzip(1);
+            let oversized = gzip(64 * 1024 * 1024 + 1);
+            let mut responses = [
+                ("200 OK", &b"x"[..]),
+                ("200 OK", &b"x"[..]),
+                ("200 OK", small.as_slice()),
+                ("403 Forbidden", &b""[..]),
+                ("404 Not Found", &b""[..]),
+                ("500 Internal Server Error", &b""[..]),
+                ("200 OK", oversized.as_slice()),
+            ]
+            .into_iter()
+            .enumerate()
+            .peekable();
+            let mut accepted = 0;
+            let mut connections_for_three = 0;
+            while responses.peek().is_some() {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                accepted += 1;
+                let mut reader = BufReader::new(socket);
+                while let Some(&(index, (status, body))) = responses.peek() {
+                    let mut lines = (&mut reader).lines();
+                    let Some(request) = lines.next() else { break };
+                    assert!(request.unwrap().starts_with("GET "));
+                    assert!(lines.any(|line| line.unwrap().is_empty()));
+                    responses.next();
+                    if index == 2 {
+                        connections_for_three = accepted;
+                    }
+                    let connection = if index < 2 { "keep-alive" } else { "close" };
+                    let socket = reader.get_mut();
+                    write!(
+                        socket,
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    socket.write_all(body).unwrap();
+                    if connection == "close" {
+                        break;
+                    }
+                }
+            }
+            connections_for_three
+        });
+
+        for _ in 0..3 {
+            assert_eq!(songsterr::http_get(&url), Ok(b"x".to_vec()));
+        }
+        let forbidden = songsterr::http_get(&url).map_err(offline);
+        let missing = songsterr::http_get(&url).map_err(offline);
+        let failed = songsterr::http_get(&url).map_err(offline);
+        let oversized = songsterr::http_get(&url).map(|body| body.len());
+        assert_eq!(
+            (server.join().unwrap(), forbidden, missing, failed, oversized),
+            (
+                1,
+                Err("Songsterr denied access (403). Open the tab on Songsterr to check access.".into()),
+                Err("Songsterr has no tab at this link. Check the link and try again.".into()),
+                Err("Songsterr didn't answer (http status: 500). Check the connection and try again.".into()),
+                Err("the response body is larger than request limit: 67108864".into()),
+            )
+        );
+    }
 
     #[test]
     fn same_named_parts_are_told_apart() {
