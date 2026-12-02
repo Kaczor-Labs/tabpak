@@ -64,6 +64,8 @@ tabpak convert https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s
 
 To convert a local score without the network, run `tabpak convert <score.json> --audio <file>`.
 
+Songsterr stem processing uses up to four workers. Set `TABPAK_STEM_WORKERS=1` to process stems with one worker.
+
 `tabpak convert` takes:
 
 | Flag | Meaning |

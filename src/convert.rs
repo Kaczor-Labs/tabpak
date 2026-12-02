@@ -5,7 +5,10 @@ use std::sync::mpsc;
 
 use serde_json::{Value, json};
 
-use crate::audio::{self, stems::MixError};
+use crate::audio::{
+    self,
+    stems::{MixError, Processing},
+};
 use crate::chart::{self, Slot};
 use crate::feedpak::{self, CompressionMethod::{Deflated, Stored}, Entry};
 use crate::score::{self, Score, Track};
@@ -401,6 +404,27 @@ pub fn convert_with(
     get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync),
     report: &mut dyn FnMut(Step, f32),
 ) -> Result<Done, String> {
+    convert_with_stem_cancel(song, req, get, report, &|| false)
+}
+
+/// Convert with a supplied fetcher and poll for cancellation while processing Songsterr stems.
+pub fn convert_with_stem_cancel(
+    song: &Song,
+    req: &Request,
+    get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync),
+    report: &mut dyn FnMut(Step, f32),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Done, String> {
+    convert_with_processing(song, req, get, report, &Processing::new(cancelled))
+}
+
+fn convert_with_processing(
+    song: &Song,
+    req: &Request,
+    get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync),
+    report: &mut dyn FnMut(Step, f32),
+    processing: &Processing<'_>,
+) -> Result<Done, String> {
     if song.score_id.is_some() && !matches!(req.source, Source::File(_)) {
         return Err("A local score needs its own audio file. Use --audio <file>.".into());
     }
@@ -502,7 +526,7 @@ pub fn convert_with(
         audio.seconds
     } else {
         let picked: Vec<_> = part_stems.iter().map(|(index, ..)| *index).collect();
-        let mut mix = audio::stems::mix(stems, |index| song.parts.iter().any(|p| p.index == index), &picked)
+        let mut mix = audio::stems::mix(stems, |index| song.parts.iter().any(|p| p.index == index), &picked, scratch.path(), processing)
             .map_err(|error| match error {
                 MixError::Decode(error) => stem_download_error(error),
                 MixError::Rates(rates) => {
@@ -511,11 +535,16 @@ pub fn convert_with(
                 }
                 MixError::Empty => "Songsterr's sound came back empty. Try again, or use the recording.".into(),
                 MixError::Encode(error) => format!("The audio didn't encode ({error})."),
+                MixError::Write(error) => format!("Couldn't save the audio ({error}). Check the free space and try again."),
+                MixError::Cancelled => "Songsterr stem processing was cancelled.".into(),
             })?;
-        let mut add_stem = |id: &str, name: &str, default: bool, data| {
+        let mut add_stem = |id: &str, name: &str, default: bool, mut data: std::fs::File| {
             let path = format!("stems/{id}.ogg");
             stem_entries.push(json!({"id": id, "file": path, "default": default, "name": name}));
-            files.push(Entry::bytes(path, Stored, data));
+            files.push(Entry::writer(path, Stored, move |out| {
+                std::io::copy(&mut data, out)?;
+                Ok(())
+            }));
         };
         for (index, id, name, kind, times) in &part_stems {
             let Some(audio) = mix.parts.remove(index) else { continue };
@@ -646,29 +675,155 @@ mod tests {
         picked: Vec<usize>,
         offset: f64,
     ) -> Result<Done, String> {
+        let reference_dir = tempfile::tempdir().unwrap();
+        let reference = stem_fixture_with(reference_dir.path(), stems, picked.clone(), offset, 1, None);
+        let parallel = stem_fixture_with(dir, stems, picked, offset, 4, None);
+        match (&reference, &parallel) {
+            (Ok(a), Ok(b)) => assert_stem_parity(&a.path, &b.path),
+            (Err(a), Err(b)) => assert_eq!(a, b),
+            (a, b) => panic!("worker count changed the result: {a:?}, {b:?}"),
+        }
+        parallel
+    }
+
+    #[derive(Clone, Copy)]
+    enum StemFault {
+        Encode,
+        Cancel,
+        FullDisk,
+    }
+
+    fn stem_fixture_with(
+        dir: &Path,
+        stems: &[Result<Vec<u8>, String>],
+        picked: Vec<usize>,
+        offset: f64,
+        workers: usize,
+        fault: Option<StemFault>,
+    ) -> Result<Done, String> {
         let fixture: Value = serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
         let mut meta = fixture["meta"].clone();
         let listed = meta["tracks"].as_array_mut().unwrap();
         listed.resize(stems.len(), json!({"instrumentId": 0}));
         let song = song_from(&meta, fixture["tracks"].as_array().unwrap().clone(), Vec::new()).unwrap();
-        convert_with(&song, &Request { parts: picked, source: Source::Songsterr, out_dir: dir.into(), offset }, &|url| {
+        let cancelled = || matches!(fault, Some(StemFault::Cancel));
+        let mut processing = Processing::new(&cancelled);
+        processing.workers = std::num::NonZeroUsize::new(workers).unwrap();
+        processing.fault = match fault {
+            Some(StemFault::Encode) => Some(audio::stems::Fault::Encode),
+            Some(StemFault::FullDisk) => Some(audio::stems::Fault::FullDisk),
+            _ => None,
+        };
+        convert_with_processing(&song, &Request { parts: picked, source: Source::Songsterr, out_dir: dir.into(), offset }, &|url| {
             let index: usize = url.rsplit('/').next().unwrap().strip_suffix(".opus").unwrap().parse().unwrap();
             stems[index].clone()
-        }, &mut |_, _| {})
+        }, &mut |_, _| {}, &processing)
     }
 
-    fn assert_stem(path: &Path, id: &str, rate: u32, channels: Vec<Vec<f32>>) {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    fn damaged_opus() -> Vec<u8> {
+        use ogg::{PacketReader, PacketWriteEndInfo, PacketWriter};
+
+        let input = include_bytes!("../harness/fixtures/0.opus");
+        let mut reader = PacketReader::new(std::io::Cursor::new(input));
+        let mut bytes = Vec::new();
+        let mut writer = PacketWriter::new(&mut bytes);
+        let mut index = 0;
+        while let Some(mut packet) = reader.read_packet().unwrap() {
+            if index == 80 {
+                packet.data = vec![3];
+            }
+            let end = if packet.last_in_stream() {
+                PacketWriteEndInfo::EndStream
+            } else if packet.last_in_page() {
+                PacketWriteEndInfo::EndPage
+            } else {
+                PacketWriteEndInfo::NormalPacket
+            };
+            let (serial, granule) = (packet.stream_serial(), packet.absgp_page());
+            writer.write_packet(packet.data.into_boxed_slice(), serial, end, granule).unwrap();
+            index += 1;
+        }
+        assert!(index > 80);
+        bytes
+    }
+
+    fn assert_stem_failure(fault: Option<StemFault>, cause: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let sibling = dir.path().join("keep.tmp");
+        std::fs::write(&sibling, b"other job").unwrap();
+        let source = include_bytes!("../harness/fixtures/0.opus").to_vec();
+        let mut stems = vec![Ok(source); 3];
+        let pack = stem_fixture_with(dir.path(), &stems, vec![0, 1], 0.0, 2, None).unwrap().path;
+        let previous = std::fs::read(&pack).unwrap();
+        if fault.is_none() {
+            stems[1] = Ok(damaged_opus());
+        }
+        let started = std::time::Instant::now();
+        let error = stem_fixture_with(dir.path(), &stems, vec![0, 1], 0.0, 2, fault).unwrap_err();
+        assert!(error.contains(cause), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(std::fs::read(&pack).unwrap(), previous);
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"other job");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn parallel_stems_report_midstream_decoder_error() {
+        assert_stem_failure(None, "opus: packet shorter than its framing requires");
+    }
+
+    #[test]
+    fn parallel_stems_report_encoder_error() {
+        assert_stem_failure(Some(StemFault::Encode), "injected encoder failure");
+    }
+
+    #[test]
+    fn parallel_stems_stop_when_consumer_cancels() {
+        assert_stem_failure(Some(StemFault::Cancel), "stem processing was cancelled");
+    }
+
+    #[test]
+    fn parallel_stems_report_full_disk() {
+        assert_stem_failure(Some(StemFault::FullDisk), "injected disk is full");
+    }
+
+    fn read_stem(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Pcm {
         let mut data = Vec::new();
-        zip.by_name(&format!("stems/{id}.ogg")).unwrap().read_to_end(&mut data).unwrap();
-        let actual = audio::decode_bytes(data, "ogg").unwrap();
-        let expected = audio::decode_bytes(audio::encode_ogg(&Pcm { rate, channels }).unwrap(), "ogg").unwrap();
-        assert_eq!(actual.rate, rate);
+        zip.by_name(name).unwrap().read_to_end(&mut data).unwrap();
+        audio::decode_bytes(data, "ogg").unwrap()
+    }
+
+    fn assert_samples(actual: Pcm, expected: Pcm, id: &str) {
+        assert_eq!(actual.rate, expected.rate, "{id} sample rate");
         assert_eq!(actual.channels.len(), expected.channels.len(), "{id} channels");
         for (a, b) in actual.channels.iter().zip(&expected.channels) {
             assert_eq!(a.len(), b.len(), "{id} frames");
             assert!(a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()), "{id} samples differ");
         }
+    }
+
+    fn assert_stem_parity(reference: &Path, parallel: &Path) {
+        let open = |path| zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let (mut reference, mut parallel) = (open(reference), open(parallel));
+        let stems = |pack: &zip::ZipArchive<std::fs::File>| {
+            pack.file_names().map(Result::unwrap)
+                .filter(|name| name.starts_with("stems/"))
+                .map(std::borrow::Cow::into_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let names = stems(&reference);
+        assert_eq!(names, stems(&parallel));
+        for name in names {
+            assert_samples(read_stem(&mut parallel, &name), read_stem(&mut reference, &name), &name);
+        }
+    }
+
+    fn assert_stem(path: &Path, id: &str, rate: u32, channels: Vec<Vec<f32>>) {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let actual = read_stem(&mut zip, &format!("stems/{id}.ogg"));
+        let expected = audio::decode_bytes(audio::encode_ogg(&Pcm { rate, channels }).unwrap(), "ogg").unwrap();
+        assert_eq!(actual.rate, rate);
+        assert_samples(actual, expected, id);
     }
 
     #[test]
