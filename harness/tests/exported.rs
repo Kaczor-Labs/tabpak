@@ -250,6 +250,43 @@ fn player_tags_match() {
 }
 
 #[test]
+fn player_loads_an_offline_score_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let score = dir.path().join("score.json");
+    fs::write(
+        &score,
+        include_str!("../../tests/fixtures/offline-score.json"),
+    )
+    .unwrap();
+    let audio = fixtures().join("file.wav");
+    let args = [
+        "convert".into(),
+        score.to_str().unwrap().into(),
+        "--audio".into(),
+        audio.to_str().unwrap().into(),
+        "--out".into(),
+        dir.path().to_str().unwrap().into(),
+    ];
+    let get = |url: &str| -> Result<Vec<u8>, String> { panic!("unexpected request: {url}") };
+    let path = tabpak::cli::run_with(&args, &get).unwrap();
+    let path = Path::new(&path);
+    let baseline: Baseline = serde_json::from_str(include_str!("../baseline.json")).unwrap();
+    PackAudio::load(path)
+        .unwrap()
+        .check(&baseline.stems["wav"])
+        .unwrap();
+
+    let mut package = Package::open(path, &Keys::default(), None).unwrap();
+    assert_eq!(package.arrangements.len(), 2);
+    for info in package.arrangements.clone() {
+        let arr = package.load_info(&info, 1.0).unwrap();
+        assert_eq!(arr.notes.len(), 4);
+        assert_eq!(arr.chords.len(), if info.is_bass { 0 } else { 2 });
+        exact_time(arr.notes[0].time, 0.125);
+    }
+}
+
+#[test]
 fn exported_packs_match_player_baseline() {
     let baseline: Baseline = serde_json::from_str(include_str!("../baseline.json")).unwrap();
     let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,6 @@
 //! The same conversion from a terminal: `tabpak info <link>` and `tabpak convert <link>`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::convert::{self, Kind, Request, Source, Step};
 use crate::songsterr;
@@ -10,15 +10,16 @@ tabpak-desktop               open the window
 tabpak info <link or id>     list the song's parts
 tabpak search <words>        find songs on Songsterr
 tabpak convert <link or id>  write the feedpak
+tabpak convert <score.json> --audio <file>   convert without the network
     --only bass|guitar       convert only these parts (default: the kind the link names, else all)
     --audio recording|songsterr|<file>   where the sound comes from (default: recording)
     --video <YouTube id>     take the recording and its sync from this video
     --out <folder>           where the file goes (default: ~/quickRS-songs)
     --offset <seconds>       move every note later (negative: earlier)";
 
-fn song_of(text: &str) -> Result<convert::Song, String> {
+fn song_of(text: &str, get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync)) -> Result<convert::Song, String> {
     let id = songsterr::song_id_of(text).ok_or("That isn't a Songsterr link or song number.")?;
-    convert::load_song(id)
+    convert::load_song_with(id, get)
 }
 
 fn clock(seconds: f64) -> String {
@@ -27,6 +28,11 @@ fn clock(seconds: f64) -> String {
 
 /// Run a command; the text to print, or the error.
 pub fn run(args: &[String]) -> Result<String, String> {
+    run_with(args, &songsterr::http_get)
+}
+
+/// Run a command with a supplied fetcher for song loads and conversions.
+pub fn run_with(args: &[String], get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync)) -> Result<String, String> {
     let mut out = Vec::new();
     match args.first().map(String::as_str) {
         Some("search") => {
@@ -36,7 +42,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
             }
         }
         Some("info") => {
-            let song = song_of(args.get(1).ok_or(USAGE)?)?;
+            let song = song_of(args.get(1).ok_or(USAGE)?, get)?;
             out.push(format!("{} - {}  ({} measures, {} at the tab's tempo)", song.artist, song.title, song.measures, clock(song.seconds)));
             for p in &song.parts {
                 out.push(format!("  {:>2}  {:<6} {:<40} {:<14} {} notes", p.index, p.kind.label(), p.name, p.tuning_name, p.notes));
@@ -48,8 +54,10 @@ pub fn run(args: &[String]) -> Result<String, String> {
         }
         Some("convert") => {
             let link = args.get(1).ok_or(USAGE)?;
-            let song = song_of(link)?;
-            let mut kind = match songsterr::instrument_in_link(link) {
+            let path = Path::new(link);
+            let local = !link.contains("://") && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            let song = if local { convert::load_score(path)? } else { song_of(link, get)? };
+            let mut kind = match (!local).then(|| songsterr::instrument_in_link(link)).flatten() {
                 Some("bass") => Some(Kind::Bass),
                 _ => None,
             };
@@ -81,7 +89,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
             req.parts = song.parts_of(if all { None } else { kind });
             eprintln!("{} - {}", song.artist, song.title);
             let mut last = (Step::Audio, -1i32);
-            let done = convert::convert(&song, &req, &mut |step, fraction| {
+            let done = convert::convert_with(&song, &req, get, &mut |step, fraction| {
                 let now = (step, (fraction * 10.0) as i32);
                 if now != last {
                     last = now;

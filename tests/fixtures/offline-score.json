@@ -1,0 +1,49 @@
+{
+  "tabpak_score": 1,
+  "id": "paper-kites",
+  "title": "Paper Kites",
+  "artist": "Test Band",
+  "transcriber": "Test Author",
+  "timing": "songsterr",
+  "tracks": [
+    {
+      "id": 7,
+      "name": "High strings",
+      "data": {
+        "instrumentId": 25,
+        "strings": 6,
+        "tuning": [64, 59, 55, 50, 45, 40],
+        "automations": {"tempo": [{"measure": 0, "position": 0, "bpm": 240, "type": 4}]},
+        "measures": [
+          {"signature": [2, 4], "repeatStart": true, "voices": [
+            {"beats": [{"duration": [1, 4], "notes": [{"string": 1, "fret": 3}]}]},
+            {"beats": [{"duration": [1, 4], "rest": true}, {"duration": [1, 4], "notes": [{"string": 3, "fret": 5}]}]}
+          ]},
+          {"repeat": 2, "voices": [
+            {"beats": [{"duration": [1, 2], "notes": [{"string": 1, "fret": 7}, {"string": 2, "fret": 9}]}]}
+          ]}
+        ]
+      }
+    },
+    {
+      "id": 11,
+      "name": "Low strings",
+      "data": {
+        "instrumentId": 33,
+        "strings": 4,
+        "tuning": [43, 38, 33, 28],
+        "automations": {"tempo": [{"measure": 0, "position": 0, "bpm": 240, "type": 4}]},
+        "measures": [
+          {"signature": [2, 4], "repeatStart": true, "voices": [
+            {"beats": [{"duration": [1, 2], "notes": [{"string": 3, "fret": 2}]}]}
+          ]},
+          {"repeat": 2, "voices": [
+            {"beats": [{"duration": [1, 2], "notes": [{"string": 2, "fret": 4}]}]}
+          ]}
+        ]
+      }
+    }
+  ],
+  "sync": [0.125, 0.5, 0.875, 1.25],
+  "provenance": {"source": "file"}
+}

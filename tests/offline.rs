@@ -1,0 +1,184 @@
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+use tabpak::{cli, feedpak};
+use zip::ZipArchive;
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn entry(pack: &mut ZipArchive<File>, name: &str) -> String {
+    let mut text = String::new();
+    pack.by_name(name)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+fn notes(value: &Value) -> Vec<(f64, i64, i64, f64)> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            (
+                n["t"].as_f64().unwrap(),
+                n["s"].as_i64().unwrap(),
+                n["f"].as_i64().unwrap(),
+                n["sus"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn offline_score_converts_and_appears_in_saved_songs() {
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("tabpak-offline-test-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let score = dir.0.join("score.json");
+    let fixture = include_str!("fixtures/offline-score.json");
+    fs::write(&score, fixture).unwrap();
+    let audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/fixtures/file.wav");
+    let mut args = [
+        "convert".into(),
+        score.to_str().unwrap().into(),
+        "--audio".into(),
+        audio.to_str().unwrap().into(),
+        "--out".into(),
+        dir.0.to_str().unwrap().into(),
+    ];
+    let requests = AtomicUsize::new(0);
+    let get = |url: &str| -> Result<Vec<u8>, String> {
+        requests.fetch_add(1, Ordering::Relaxed);
+        panic!("unexpected request: {url}")
+    };
+    let run = |args: &[String]| cli::run_with(args, &get);
+    let path = run(&args).unwrap_or_else(|message| panic!("{message}"));
+    let mut pack = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+    let manifest = entry(&mut pack, "manifest.yaml");
+    assert!(manifest.contains("tabpak:\n  score_id: \"paper-kites\"\n"));
+    assert!(!manifest.contains("songsterr:"));
+    assert!(!manifest.contains("cover:"));
+    assert!(pack.by_name("stems/full.ogg").is_ok());
+    let guitar: Value = serde_json::from_str(&entry(&mut pack, "arrangements/lead.json")).unwrap();
+    assert_eq!(
+        notes(&guitar["notes"]),
+        [
+            (0.125, 4, 3, 0.159),
+            (0.312, 2, 5, 0.159),
+            (0.875, 4, 3, 0.159),
+            (1.062, 2, 5, 0.159),
+        ]
+    );
+    assert_eq!(
+        guitar["chords"],
+        json!([
+            {"t": 0.5, "id": 0, "notes": [{"s": 3, "f": 9, "sus": 0.319}, {"s": 4, "f": 7, "sus": 0.319}]},
+            {"t": 1.25, "id": 0, "notes": [{"s": 3, "f": 9, "sus": 0.319}, {"s": 4, "f": 7, "sus": 0.319}]}
+        ])
+    );
+    let bass: Value = serde_json::from_str(&entry(&mut pack, "arrangements/bass.json")).unwrap();
+    assert_eq!(
+        notes(&bass["notes"]),
+        [
+            (0.125, 0, 2, 0.319),
+            (0.5, 1, 4, 0.319),
+            (0.875, 0, 2, 0.319),
+            (1.25, 1, 4, 0.319),
+        ]
+    );
+    assert_eq!(bass["chords"], json!([]));
+    let saved = feedpak::list_saved(&dir.0);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].path, Path::new(&path));
+    assert_eq!(saved[0].title, "Paper Kites");
+    assert_eq!(saved[0].artist, "Test Band");
+    assert_eq!(saved[0].parts, ["High strings", "Low strings"]);
+    assert_eq!(saved[0].song_id, None);
+    assert!(!saved[0].songsterr_sound);
+    assert!(saved[0].cover.is_none());
+    drop(pack);
+
+    let mut document: Value = serde_json::from_str(fixture).unwrap();
+    document.as_object_mut().unwrap().remove("sync");
+    fs::write(&score, document.to_string()).unwrap();
+    let path = run(&args).unwrap();
+    let mut pack = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let bass: Value = serde_json::from_str(&entry(&mut pack, "arrangements/bass.json")).unwrap();
+    assert_eq!(
+        notes(&bass["notes"]),
+        [
+            (0.0, 0, 2, 0.44),
+            (0.5, 1, 4, 0.44),
+            (1.0, 0, 2, 0.44),
+            (1.5, 1, 4, 0.44),
+        ]
+    );
+
+    for source in ["recording", "songsterr"] {
+        args[3] = source.into();
+        assert_eq!(
+            run(&args).unwrap_err(),
+            "A local score needs its own audio file. Use --audio <file>."
+        );
+    }
+
+    args[3] = audio.to_str().unwrap().into();
+    for (field, value, message) in [
+        ("/tabpak_score", json!(2), "score version isn't supported"),
+        ("/timing", json!("unknown"), "timing isn't supported"),
+        ("/tracks", json!([]), "no guitar or bass part"),
+        (
+            "/tracks/1/id",
+            json!(7),
+            "Track id 7 appears more than once",
+        ),
+        (
+            "/tracks/1/data/tuning",
+            json!([43, 38, 33]),
+            "tuning for 4 to 8 strings",
+        ),
+        (
+            "/tracks/1/data/strings",
+            json!(9),
+            "string count that doesn't match",
+        ),
+        (
+            "/sync/0",
+            json!("0.125"),
+            "Every sync time must be a finite number",
+        ),
+    ] {
+        let mut document: Value = serde_json::from_str(fixture).unwrap();
+        *document.pointer_mut(field).unwrap() = value;
+        fs::write(&score, document.to_string()).unwrap();
+        let error = run(&args).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
+
+    let mut document: Value = serde_json::from_str(fixture).unwrap();
+    document["sync"] = json!([0.125]);
+    fs::write(&score, document.to_string()).unwrap();
+    assert_eq!(
+        run(&args).unwrap_err(),
+        "The score has 1 sync times for 4 played measures. Give each played measure one time."
+    );
+
+    File::create(&score)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    let error = run(&args).unwrap_err();
+    assert!(error.contains("larger than 64 MiB"), "{error}");
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+}
