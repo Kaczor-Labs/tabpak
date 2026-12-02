@@ -1,5 +1,6 @@
-//! The terminal program builds without the window: nothing the `tabpak` package depends on draws, opens a
-//! file picker or reads the clipboard. Those crates belong to `tabpak-desktop`.
+//! The terminal program builds and tests without the window: nothing the `tabpak` package depends on, also for
+//! its tests and build scripts, draws, opens a file picker or reads the clipboard. Those crates belong to
+//! `tabpak-desktop`.
 
 use std::process::Command;
 
@@ -8,7 +9,7 @@ const WINDOW_ONLY: [&str; 10] = ["eframe", "egui", "wgpu", "glow", "glutin", "wi
 #[test]
 fn the_terminal_program_needs_no_window_crate() {
     let tree = Command::new(env!("CARGO"))
-        .args(["tree", "-p", "tabpak", "-e", "normal", "--offline", "--locked"])
+        .args(["tree", "-p", "tabpak", "--offline", "--locked"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("cargo runs");
