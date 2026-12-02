@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 
 use crate::audio::{self, Pcm};
 use crate::chart::{self, Slot};
+use crate::feedpak::{self, CompressionMethod::{Deflated, Stored}, Entry};
 use crate::score::{self, Score, Track};
-use crate::{feedpak, songsterr};
+use crate::songsterr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -332,23 +333,6 @@ fn apart(places: usize, hits: usize, last_note: Option<f64>, last_sound: f64) ->
     (misses >= 2 && misses * 4 > places) || last_note.is_some_and(|t| t > last_sound + 0.1)
 }
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Scratch, String> {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("tabpak-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make a working folder ({e})."))?;
-        Ok(Scratch(dir))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Videos to try, best first: the song's main video, then the others by how completely they are synced.
 fn candidates(song: &Song, wanted: Option<&str>) -> Vec<Video> {
     if let Some(id) = wanted {
@@ -425,30 +409,30 @@ pub fn convert_with(
     }
     let nominal: Vec<f64> = song.slots.iter().map(|s| s.seconds).collect();
     let mut notes = Vec::new();
-    let scratch = Scratch::new()?;
+    let scratch = tempfile::tempdir().map_err(|e| format!("Couldn't make a working folder ({e})."))?;
 
     // 1. the audio
     report(Step::Audio, 0.0);
     let mut video: Option<Video> = None;
     let mut stems: Vec<(usize, Pcm)> = Vec::new();
-    let mut recording: Option<Pcm> = None;
+    let mut recording = None;
     let (label, kind) = match &req.source {
         Source::Songsterr => {
             stems = songsterr_stems(song, get, &mut |f| report(Step::Audio, f))?;
             ("Songsterr sound".to_string(), "songsterr")
         }
         Source::File(path) => {
-            recording = Some(audio::decode(path).map_err(|e| format!("That audio file didn't open: {e}. Pick an MP3, M4A, FLAC, WAV or OGG file."))?);
+            recording = Some(audio::prepare_for_pack(path, scratch.path()).map_err(|e| format!("That audio file didn't open: {e}. Pick an MP3, M4A, FLAC, WAV or OGG file."))?);
             video = candidates(song, None).into_iter().next();
             ("your file".to_string(), "file")
         }
         Source::Recording | Source::Video(_) => {
             let wanted = if let Source::Video(id) = &req.source { Some(id.as_str()) } else { None };
             for v in candidates(song, wanted) {
-                match audio::download(&v.id, &scratch.0, &mut |f| report(Step::Audio, f * 0.9)) {
-                    Ok(path) => match audio::decode(&path) {
-                        Ok(pcm) => {
-                            recording = Some(pcm);
+                match audio::download(&v.id, scratch.path(), &mut |f| report(Step::Audio, f * 0.9)) {
+                    Ok(path) => match audio::prepare_for_pack(&path, scratch.path()) {
+                        Ok(audio) => {
+                            recording = Some(audio);
                             video = Some(v);
                             break;
                         }
@@ -487,14 +471,14 @@ pub fn convert_with(
     let guitar_ids = ["lead".to_string(), "rhythm".to_string()].into_iter().chain((3..).map(|k| format!("guitar{k}")));
     let bass_ids = ["bass".to_string()].into_iter().chain((2..).map(|k| format!("bass{k}")));
     let (mut guitar_ids, mut bass_ids) = (guitar_ids, bass_ids);
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut files = Vec::new();
     let (mut entries, mut done_parts, mut part_stems) = (Vec::new(), Vec::new(), Vec::new());
     for part in &picked {
         let id = if part.kind == Kind::Bass { bass_ids.next() } else { guitar_ids.next() }.unwrap_or_default();
         let (chart, count) = chart::build_chart(&part.track, &starts, &part.name);
         let path = format!("arrangements/{id}.json");
         entries.push(json!({"id": id, "name": part.name, "type": part.kind.label(), "file": path, "tuning": chart["tuning"], "capo": chart["capo"]}));
-        files.push((path, json_bytes(&chart)));
+        files.push(Entry::bytes(path, Deflated, json_bytes(&chart)));
         done_parts.push((part.name.clone(), count));
         let mut times: Vec<f64> = ["notes", "chords"].iter().flat_map(|k| chart[*k].as_array().into_iter().flatten()).filter_map(|n| n["t"].as_f64()).collect();
         times.sort_by(f64::total_cmp);
@@ -502,14 +486,12 @@ pub fn convert_with(
     }
     let tracks: Vec<&Value> = song.parts.iter().map(|p| &p.track).collect();
     let sections = chart::section_marks(&tracks, &song.order, &starts);
-    files.push(("song_timeline.json".into(), json_bytes(&chart::timeline(&song.slots, &starts, sections))));
+    files.push(Entry::bytes("song_timeline.json", Deflated, json_bytes(&chart::timeline(&song.slots, &starts, sections))));
 
     // stems: the recording alone, or each picked part, the rest of the band, and the whole mix
     let mut to_encode: Vec<(Value, Pcm)> = Vec::new();
     let (mut in_step, mut out_of_step): (Option<(usize, usize)>, bool) = (None, false);
-    if let Some(pcm) = recording {
-        to_encode.push((json!({"id": "full", "file": "stems/full.ogg", "default": true}), pcm));
-    } else {
+    if recording.is_none() {
         let all: Vec<&Pcm> = stems.iter().map(|(_, pcm)| pcm).collect();
         let mut full = audio::mix(&all).ok_or("Songsterr's sound came back empty. Try again, or use the recording.")?;
         let gain = if full.peak() > 0.98 { 0.98 / full.peak() } else { 1.0 };
@@ -543,7 +525,10 @@ pub fn convert_with(
         }
         to_encode.push((json!({"id": "full", "file": "stems/full.ogg", "default": false, "name": "Full mix"}), full));
     }
-    let seconds = to_encode.iter().map(|(_, pcm)| pcm.seconds()).fold(0.0, f64::max);
+    let seconds = recording.as_ref().map_or_else(
+        || to_encode.iter().map(|(_, pcm)| pcm.seconds()).fold(0.0, f64::max),
+        |audio| audio.seconds,
+    );
     let total = to_encode.len();
     let encoded: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
@@ -567,8 +552,16 @@ pub fn convert_with(
     let mut stem_entries = Vec::new();
     for ((entry, _), data) in to_encode.iter().zip(encoded) {
         let data = data.map_err(|e| format!("The audio didn't encode ({e})."))?;
-        files.push((entry["file"].as_str().unwrap_or_default().to_string(), data));
+        files.push(Entry::bytes(entry["file"].as_str().unwrap_or_default(), Stored, data));
         stem_entries.push(entry.clone());
+    }
+    if let Some(audio) = recording {
+        let name = "stems/full.ogg";
+        stem_entries.push(json!({"id": "full", "file": name, "default": true}));
+        files.push(Entry::writer(name, Stored, move |out| {
+            std::io::copy(&mut audio.file.reopen()?, out)?;
+            Ok(())
+        }));
     }
 
     let mut manifest = json!({
@@ -588,7 +581,7 @@ pub fn convert_with(
     let mut cover_ids: Vec<String> = video.iter().map(|v| v.id.clone()).collect();
     cover_ids.extend(candidates(song, None).into_iter().map(|v| v.id));
     if let Some(cover) = cover_ids.iter().take(3).find_map(|id| audio::cover_with(id, get)) {
-        files.push(("cover.jpg".into(), cover));
+        files.push(Entry::bytes("cover.jpg", Stored, cover));
         fields.insert("cover".into(), json!("cover.jpg"));
     }
     let video_id = video.as_ref().map(|v| v.id.as_str()).unwrap_or("");
@@ -597,13 +590,13 @@ pub fn convert_with(
     } else {
         fields.insert("songsterr".into(), json!({"song_id": song.id, "revision_id": song.revision, "video_id": video_id, "audio": kind}));
     }
-    files.insert(0, ("manifest.yaml".into(), feedpak::yaml(&manifest).into_bytes()));
+    files.insert(0, Entry::bytes("manifest.yaml", Deflated, feedpak::yaml(&manifest).into_bytes()));
 
     std::fs::create_dir_all(&req.out_dir).map_err(|e| format!("Couldn't make the songs folder ({e}). Pick another folder."))?;
     let suffix = if req.source == Source::Songsterr { " (Songsterr sound)" } else { "" };
     let name = format!("{} - {}{suffix}.feedpak", feedpak::safe_name(&song.artist), feedpak::safe_name(&song.title));
     let path = req.out_dir.join(name);
-    feedpak::write_zip(&path, &files).map_err(|e| format!("Couldn't write the song file ({e}). Check the songs folder and try again."))?;
+    feedpak::write_zip(&path, files).map_err(|e| format!("Couldn't write the song file ({e}). Check the songs folder and try again."))?;
     report(Step::Pack, 1.0);
     Ok(Done { path, parts: done_parts, seconds, audio: label, points: points.len(), measures: song.measures, notes, in_step, out_of_step })
 }

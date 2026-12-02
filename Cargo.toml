@@ -29,9 +29,12 @@ serde_json.workspace = true
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 flate2 = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+tempfile = "3"
 # Audio in: AAC from YouTube, Opus from Songsterr, and whatever file the player brings.
 symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "mp3", "flac", "wav", "pcm", "vorbis", "ogg"] }
 symphonia-opus = "0.1.3"
+lewton = "0.10.2"
+ogg = "0.8"
 # Audio out: Ogg Vorbis, the format every feedpak reader plays.
 vorbis_rs = "0.5"
 image.workspace = true

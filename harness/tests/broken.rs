@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 use tabpak::audio::{Pcm, encode_ogg};
-use tabpak::feedpak::{VERSION, write_zip, yaml};
+use tabpak::feedpak::{
+    CompressionMethod::{Deflated, Stored},
+    Entry, VERSION, write_zip, yaml,
+};
 use tabpak_harness::{PackAudio, StemStats};
 
 const RATE: u32 = 48_000;
@@ -19,13 +22,13 @@ fn validate_broken_pack(file: Option<Vec<u8>>) -> Result<(), String> {
         ],
     });
     let mut files = vec![
-        ("manifest.yaml".into(), yaml(&manifest).into_bytes()),
-        ("stems/full.ogg".into(), signal(2)),
+        Entry::bytes("manifest.yaml", Deflated, yaml(&manifest).into_bytes()),
+        Entry::bytes("stems/full.ogg", Stored, signal(2)),
     ];
     if let Some(file) = file {
-        files.push(("stems/lead.ogg".into(), file));
+        files.push(Entry::bytes("stems/lead.ogg", Stored, file));
     }
-    write_zip(&path, &files).unwrap();
+    write_zip(&path, files).unwrap();
 
     let expected = ["lead", "full"]
         .into_iter()

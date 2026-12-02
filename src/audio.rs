@@ -1,12 +1,18 @@
 //! The song's audio: a recording fetched from YouTube by yt-dlp, Songsterr's own sound, or the player's file;
-//! decoded here and written as Ogg Vorbis (the format every feedpak reader plays).
+//! packed as Ogg Vorbis (the format every feedpak reader plays).
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions, well_known::CODEC_ID_VORBIS};
+use symphonia::core::errors::Error;
+use symphonia::core::formats::{FormatOptions, FormatReader, Track, TrackType, probe::Hint, well_known::FORMAT_ID_OGG};
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::meta::MetadataOptions;
 
 use crate::songsterr::http_get;
 
@@ -95,35 +101,40 @@ fn codecs() -> &'static symphonia::core::codecs::registry::CodecRegistry {
     })
 }
 
-fn decode_symphonia(source: Box<dyn symphonia::core::io::MediaSource>, ext: &str) -> Result<Pcm, String> {
-    use symphonia::core::codecs::CodecParameters;
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
-    use symphonia::core::formats::probe::Hint;
-    use symphonia::core::formats::{FormatOptions, TrackType};
-    use symphonia::core::io::MediaSourceStream;
-    use symphonia::core::meta::MetadataOptions;
-
+fn probe(source: Box<dyn MediaSource>, ext: &str) -> Result<Box<dyn FormatReader>, String> {
     let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if !ext.is_empty() {
         hint.with_extension(ext);
     }
-    let mut format = symphonia::default::get_probe()
+    symphonia::default::get_probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .map_err(|e| e.to_string())?;
-    let track = format.default_track(TrackType::Audio).ok_or("no audio track")?.clone();
-    let Some(CodecParameters::Audio(params)) = &track.codec_params else {
-        return Err("no audio codec parameters".into());
-    };
-    let mut decoder = codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(|e| e.to_string())?;
-    let (mut rate, mut count, mut lead_cut) = (0u32, 0usize, 0usize);
-    let (mut samples, mut chunk): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+        .map_err(|e| e.to_string())
+}
+
+fn track_params(track: &Track) -> Result<&AudioCodecParameters, String> {
+    match &track.codec_params {
+        Some(symphonia::core::codecs::CodecParameters::Audio(params)) => Ok(params),
+        _ => Err("no audio codec parameters".into()),
+    }
+}
+
+fn decode_packets(
+    mut format: Box<dyn FormatReader>,
+    track: &Track,
+    strict: bool,
+    mut consume: impl FnMut(u32, usize, &[f32]) -> Result<(), String>,
+) -> Result<(u32, usize, bool), String> {
+    let mut decoder = codecs().make_audio_decoder(track_params(track)?, &AudioDecoderOptions::default()).map_err(|e| e.to_string())?;
+    let (mut rate, mut count, mut trimmed_start, mut has_samples) = (0, 0, false, false);
+    let mut chunk = Vec::new();
     loop {
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
-            Ok(None) | Err(symphonia::core::errors::Error::ResetRequired) => break,
-            Err(e) if samples.is_empty() => return Err(e.to_string()),
-            Err(_) => break,
+            Ok(None) => break,
+            Err(Error::ResetRequired) if !strict => break,
+            Err(_) if !strict && has_samples => break,
+            Err(e) => return Err(e.to_string()),
         };
         if packet.track_id != track.id {
             continue;
@@ -137,19 +148,32 @@ fn decode_symphonia(source: Box<dyn symphonia::core::io::MediaSource>, ext: &str
                 // the encoder's lead-in and padding are not part of the song
                 let frames = chunk.len() / count.max(1);
                 let lead = (packet.trim_start.get() as usize).min(frames);
-                lead_cut += lead;
+                trimmed_start |= lead > 0;
                 let tail = (packet.trim_end.get() as usize).min(frames - lead);
-                samples.extend_from_slice(&chunk[lead * count..(frames - tail) * count]);
+                let samples = &chunk[lead * count..(frames - tail) * count];
+                has_samples |= !samples.is_empty();
+                consume(rate, count, samples)?;
             }
-            Err(symphonia::core::errors::Error::DecodeError(_)) => continue, // skip a damaged packet
+            Err(Error::DecodeError(_)) if !strict => continue,
             Err(e) => return Err(e.to_string()),
         }
     }
-    if rate == 0 || count == 0 || samples.is_empty() {
+    if rate == 0 || count == 0 || !has_samples {
         return Err("no audio decoded".into());
     }
+    Ok((rate, count, trimmed_start))
+}
+
+fn decode_symphonia(source: Box<dyn MediaSource>, ext: &str) -> Result<Pcm, String> {
+    let format = probe(source, ext)?;
+    let track = format.default_track(TrackType::Audio).ok_or("no audio track")?.clone();
+    let mut samples = Vec::new();
+    let (rate, count, trimmed_start) = decode_packets(format, &track, false, |_, _, chunk| {
+        samples.extend_from_slice(chunk);
+        Ok(())
+    })?;
     // Ogg names the lead-in on the track instead of on its first packets: 6.5 ms in Songsterr's Opus
-    let lead = if lead_cut == 0 { track.delay.unwrap_or(0) as usize } else { 0 };
+    let lead = if trimmed_start { 0 } else { track.delay.unwrap_or(0) as usize };
     let frames = (samples.len() / count).saturating_sub(lead);
     let mut channels = vec![Vec::with_capacity(frames); count.min(2)];
     for frame in samples.chunks_exact(count).skip(lead) {
@@ -162,7 +186,55 @@ fn decode_symphonia(source: Box<dyn symphonia::core::io::MediaSource>, ext: &str
 
 fn decode_file(path: &Path) -> Result<Pcm, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
-    decode_symphonia(Box::new(file), path.extension().and_then(|e| e.to_str()).unwrap_or(""))
+    decode_symphonia(Box::new(file), extension(path))
+}
+
+fn extension(path: &Path) -> &str {
+    path.extension().and_then(|e| e.to_str()).unwrap_or("")
+}
+
+fn probe_file(path: &Path) -> Result<Box<dyn FormatReader>, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    probe(Box::new(file), extension(path))
+}
+
+fn has_packet_start_trim(format: &mut dyn FormatReader, track: &Track) -> Result<bool, String> {
+    // The gapless Vorbis decoder emits no PCM for its priming packet.
+    let mut priming = track_params(track)?.codec == CODEC_ID_VORBIS;
+    while let Ok(Some(packet)) = format.next_packet() {
+        if packet.track_id == track.id && !std::mem::take(&mut priming) && packet.trim_start.get() > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn stream_pcm(
+    path: &Path,
+    force_track_delay: bool,
+    strict: bool,
+    mut consume: impl FnMut(u32, usize, &[f32]) -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut format = probe_file(path)?;
+    let track = format.default_track(TrackType::Audio).ok_or("no audio track")?.clone();
+    let delay = track.delay.unwrap_or(0) as usize;
+    let packet_trim = if delay > 0 && !force_track_delay {
+        let found = has_packet_start_trim(&mut *format, &track)?;
+        format = probe_file(path)?;
+        found
+    } else {
+        false
+    };
+    let mut remaining = if packet_trim { 0 } else { delay };
+    let (_, _, trimmed_start) = decode_packets(format, &track, strict, |rate, count, samples| {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let skip = remaining.min(samples.len() / count);
+        remaining -= skip;
+        consume(rate, count, &samples[skip * count..])
+    })?;
+    Ok(delay == 0 || packet_trim == trimmed_start)
 }
 
 /// Decode audio held in memory; `ext` is the file ending it would have ("opus").
@@ -232,45 +304,238 @@ pub fn decode(path: &Path) -> Result<Pcm, String> {
         Ok(pcm) => return Ok(pcm),
         Err(e) => e,
     };
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let wav = fallback_wav(path, scratch.path(), &first)?;
+    decode_file(wav.path())
+}
+
+fn fallback_wav(path: &Path, scratch: &Path, first: &str) -> Result<tempfile::NamedTempFile, String> {
     let Ok(mut ffmpeg) = tool("ffmpeg") else {
         return Err(format!("couldn't read the audio ({first})"));
     };
-    let wav = path.with_extension("decoded.wav");
+    let wav = tempfile::Builder::new().suffix(".wav").tempfile_in(scratch).map_err(|e| e.to_string())?;
     let out = ffmpeg
         .args(["-v", "error", "-y", "-i"])
         .arg(path)
         .args(["-vn", "-c:a", "pcm_s16le"])
-        .arg(&wav)
+        .arg(wav.path())
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("couldn't read the audio ({})", last_line(&out.stderr)));
     }
-    let pcm = decode_file(&wav);
-    let _ = std::fs::remove_file(&wav);
-    pcm
+    Ok(wav)
+}
+
+const ENCODE_BLOCK: usize = 1 << 16;
+
+fn ogg_encoder<W: Write>(rate: u32, count: usize, out: W) -> Result<vorbis_rs::VorbisEncoder<W>, String> {
+    let rate = NonZeroU32::new(rate).ok_or("no sample rate")?;
+    let count = u8::try_from(count).ok().and_then(NonZeroU8::new).ok_or("invalid channel count")?;
+    vorbis_rs::VorbisEncoderBuilder::new(rate, count, out)
+        .map_err(|e| e.to_string())?
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 /// Ogg Vorbis at the encoder's default quality (about 160 kbit/s for stereo).
 pub fn encode_ogg(pcm: &Pcm) -> Result<Vec<u8>, String> {
-    let rate = NonZeroU32::new(pcm.rate).ok_or("no sample rate")?;
-    let count = NonZeroU8::new(pcm.channels.len() as u8).ok_or("no channels")?;
     let mut out = Vec::new();
-    let mut encoder = vorbis_rs::VorbisEncoderBuilder::new(rate, count, &mut out)
-        .map_err(|e| e.to_string())?
-        .build()
-        .map_err(|e| e.to_string())?;
+    let mut encoder = ogg_encoder(pcm.rate, pcm.channels.len(), &mut out)?;
     let frames = pcm.channels[0].len();
-    let block = 1 << 16;
     let mut at = 0;
     while at < frames {
-        let end = (at + block).min(frames);
+        let end = (at + ENCODE_BLOCK).min(frames);
         let slices: Vec<&[f32]> = pcm.channels.iter().map(|c| &c[at..end]).collect();
         encoder.encode_audio_block(&slices).map_err(|e| e.to_string())?;
         at = end;
     }
     encoder.finish().map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+struct OggBlocks {
+    encoder: vorbis_rs::VorbisEncoder<File>,
+    channels: Vec<Vec<f32>>,
+    rate: u32,
+    source_channels: usize,
+    frames: u64,
+}
+
+impl OggBlocks {
+    fn new(rate: u32, source_channels: usize, out: File) -> Result<Self, String> {
+        let count = source_channels.min(2);
+        Ok(Self {
+            encoder: ogg_encoder(rate, count, out)?,
+            channels: (0..count).map(|_| Vec::with_capacity(ENCODE_BLOCK)).collect(),
+            rate,
+            source_channels,
+            frames: 0,
+        })
+    }
+
+    fn push(&mut self, rate: u32, count: usize, samples: &[f32]) -> Result<(), String> {
+        if rate != self.rate || count != self.source_channels {
+            return Err("audio format changed while decoding".into());
+        }
+        let mut frames = samples.chunks_exact(count);
+        self.frames += frames.len() as u64;
+        while frames.len() > 0 {
+            let take = ENCODE_BLOCK - self.channels[0].len();
+            for frame in frames.by_ref().take(take) {
+                for (channel, &sample) in self.channels.iter_mut().zip(frame) {
+                    channel.push(sample);
+                }
+            }
+            if self.channels[0].len() == ENCODE_BLOCK {
+                self.flush_block()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<(), String> {
+        let block: Vec<&[f32]> = self.channels.iter().map(Vec::as_slice).collect();
+        self.encoder.encode_audio_block(&block).map_err(|e| e.to_string())?;
+        self.channels.iter_mut().for_each(Vec::clear);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<f64, String> {
+        if !self.channels[0].is_empty() {
+            self.flush_block()?;
+        }
+        self.encoder.finish().map_err(|e| e.to_string())?;
+        Ok(self.frames as f64 / f64::from(self.rate))
+    }
+}
+
+fn transcode_file(path: &Path, dest: &Path, force_track_delay: bool) -> Result<Option<f64>, String> {
+    let mut out = Some(File::create(dest).map_err(|e| e.to_string())?);
+    let mut blocks = None;
+    let matched = stream_pcm(path, force_track_delay, false, |rate, count, samples| {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let encoder = match &mut blocks {
+            Some(encoder) => encoder,
+            None => blocks.insert(OggBlocks::new(rate, count, out.take().expect("encoder output"))?),
+        };
+        encoder.push(rate, count, samples)
+    })?;
+    if !matched {
+        return Ok(None);
+    }
+    blocks.ok_or("no audio decoded")?.finish().map(Some)
+}
+
+fn transcode(path: &Path, dest: &Path) -> Result<f64, String> {
+    if let Some(seconds) = transcode_file(path, dest, false)? {
+        return Ok(seconds);
+    }
+    // A damaged packet can declare a trim without producing samples.
+    transcode_file(path, dest, true)?.ok_or_else(|| "audio delay changed while decoding".into())
+}
+
+#[derive(Default)]
+struct Impulses {
+    frames: u64,
+    first: Option<u64>,
+    last: Option<u64>,
+    peak: f32,
+}
+
+impl Impulses {
+    fn push(&mut self, channels: usize, samples: &[f32]) {
+        for frame in samples.chunks_exact(channels) {
+            let index = self.frames;
+            self.frames += 1;
+            let peak = frame.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
+            if peak < 0.1 {
+                continue;
+            }
+            if self.last.is_none_or(|last| index - last > 4096) {
+                self.first = self.first.or(self.last);
+                self.last = Some(index);
+                self.peak = peak;
+            } else if peak > self.peak {
+                self.last = Some(index);
+                self.peak = peak;
+            }
+        }
+    }
+
+    fn positions(&self) -> (u64, Option<u64>, Option<u64>) {
+        (self.frames, self.first.or(self.last), self.last)
+    }
+}
+
+fn vorbis_track(path: &Path) -> Option<Track> {
+    let format = probe_file(path).ok()?;
+    let [track] = format.tracks() else { return None };
+    let params = track_params(track).ok()?;
+    let channels = params.channels.as_ref()?.count();
+    (format.format_info().format == FORMAT_ID_OGG && params.codec == CODEC_ID_VORBIS && (1..=2).contains(&channels))
+        .then(|| track.clone())
+}
+
+fn verified_vorbis_duration(path: &Path, serial: u32) -> Option<f64> {
+    use lewton::{inside_ogg::OggStreamReader, samples::InterleavedSamples};
+
+    let mut packets = ogg::reading::PacketReader::new(BufReader::new(File::open(path).ok()?));
+    let (mut started, mut ended) = (false, false);
+    while let Some(packet) = packets.read_packet().ok()? {
+        let first = !started;
+        if packet.stream_serial() != serial || ended || packet.first_in_stream() != first {
+            return None;
+        }
+        started = true;
+        ended = packet.last_in_stream();
+    }
+    if !ended {
+        return None;
+    }
+    let mut player = OggStreamReader::new(BufReader::new(File::open(path).ok()?)).ok()?;
+    let rate = player.ident_hdr.audio_sample_rate;
+    let count = usize::from(player.ident_hdr.audio_channels);
+    let mut native = Impulses::default();
+    while let Some(block) = player.read_dec_packet_generic::<InterleavedSamples<f32>>().ok()? {
+        native.push(count, &block.samples);
+    }
+    let mut tabpak = Impulses::default();
+    let matched = stream_pcm(path, false, true, |decoded_rate, decoded_count, samples| {
+        if (rate, count) != (decoded_rate, decoded_count) {
+            return Err("Vorbis decoder format mismatch".into());
+        }
+        tabpak.push(count, samples);
+        Ok(())
+    }).ok()?;
+    (matched && native.frames > 0 && native.positions() == tabpak.positions())
+        .then(|| native.frames as f64 / f64::from(rate))
+}
+
+pub(crate) struct PackAudio {
+    pub file: tempfile::NamedTempFile,
+    pub seconds: f64,
+}
+
+pub(crate) fn prepare_for_pack(path: &Path, scratch: &Path) -> Result<PackAudio, String> {
+    let mut file = tempfile::Builder::new().suffix(".ogg").tempfile_in(scratch).map_err(|e| e.to_string())?;
+    let ext = extension(path);
+    if (ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga")) && vorbis_track(path).is_some() {
+        io::copy(&mut File::open(path).map_err(|e| e.to_string())?, &mut file).map_err(|e| e.to_string())?;
+        if let Some(seconds) = vorbis_track(file.path()).and_then(|track| verified_vorbis_duration(file.path(), track.id)) {
+            return Ok(PackAudio { file, seconds });
+        }
+    }
+    let seconds = match transcode(path, file.path()) {
+        Ok(seconds) => seconds,
+        Err(first) => {
+            let wav = fallback_wav(path, scratch, &first)?;
+            transcode(wav.path(), file.path())?
+        }
+    };
+    Ok(PackAudio { file, seconds })
 }
 
 /// The video's thumbnail cut to a square JPEG; a song without a cover is fine.

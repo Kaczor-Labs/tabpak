@@ -9,7 +9,7 @@ use qrs_formats::song_audio::{Codec, EncodedAudio};
 use qrs_formats::{Keys, Package};
 use serde::Deserialize;
 use serde_json::Value;
-use tabpak::convert::{Request, Source, convert_with, song_from};
+use tabpak::convert::{Request, Source, Step, convert_with, song_from};
 use tabpak_harness::{PackAudio, StemStats};
 use toml_edit::DocumentMut;
 
@@ -37,6 +37,17 @@ fn fixtures() -> PathBuf {
 }
 
 fn export(inputs: &Path, out: &Path, source: Source, offset: f64, stem_count: usize) -> PathBuf {
+    export_with_report(inputs, out, source, offset, stem_count, &mut |_, _| {})
+}
+
+fn export_with_report(
+    inputs: &Path,
+    out: &Path,
+    source: Source,
+    offset: f64,
+    stem_count: usize,
+    report: &mut dyn FnMut(Step, f32),
+) -> PathBuf {
     let Tab {
         meta,
         tracks,
@@ -63,9 +74,7 @@ fn export(inputs: &Path, out: &Path, source: Source, offset: f64, stem_count: us
             .ok_or_else(|| format!("unexpected fetch: {url}"))?;
         fs::read(inputs.join(format!("{name}.opus"))).map_err(|error| error.to_string())
     };
-    let path = convert_with(&song, &request, &get, &mut |_, _| {})
-        .unwrap()
-        .path;
+    let path = convert_with(&song, &request, &get, report).unwrap().path;
     let mut expected = BTreeMap::from([("https://i.ytimg.com/vi/fixture/hqdefault.jpg".into(), 1)]);
     for index in 0..stem_count {
         expected.insert(
@@ -352,6 +361,150 @@ fn exported_packs_match_player_baseline() {
         repeated_encode_samples_equal(),
         baseline.repeated_encode_samples_equal
     );
+}
+
+#[test]
+fn verified_vorbis_keeps_the_input_hash() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = fixtures();
+    let input = fixtures.join("copy.ogg");
+    let bytes = fs::read(&input).unwrap();
+    let decoded = tabpak::audio::decode(&input).unwrap();
+    let native = decode(&EncodedAudio {
+        data: bytes.clone(),
+        codec: Codec::Ogg,
+        origin: "song.ogg".into(),
+    })
+    .unwrap();
+    assert_eq!(native.frames(), decoded.channels[0].len(), "copy gate");
+    let out = export(&fixtures, dir.path(), Source::File(input), 0.0, 0);
+    let mut package = Package::open(&out, &Keys::default(), None).unwrap();
+    let payload = qrs_formats::song_audio::song_audio(&mut package, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&payload.data)),
+        format!("{:x}", Sha256::digest(&bytes)),
+        "Vorbis payload SHA-256"
+    );
+    let stats = PackAudio::load(&out).unwrap().stats();
+    assert_eq!(stats["full"].first_impulse, Some(4000));
+    assert_eq!(stats["full"].last_impulse, Some(24000));
+}
+
+#[test]
+fn concurrent_conversions_replace_the_same_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = fixtures();
+    let other_job = dir.path().join("Test Band - Synthetic Tab.feedpak.part");
+    fs::write(&other_job, b"another job's output").unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let convert = || {
+            let mut ready = false;
+            export_with_report(
+                &fixtures,
+                dir.path(),
+                Source::File(fixtures.join("file.wav")),
+                0.0,
+                0,
+                &mut |step, progress| {
+                    if matches!(step, Step::Pack) && progress == 1.0 && !ready {
+                        ready = true;
+                        barrier.wait();
+                    }
+                },
+            )
+        };
+        let first = scope.spawn(convert);
+        let second = scope.spawn(convert);
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        assert_eq!(first, second);
+        PackAudio::load(&first).unwrap();
+        assert!(
+            matches!(fs::read(other_job), Ok(bytes) if bytes == b"another job's output"),
+            "conversion touched another job's temp file"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    });
+}
+
+#[test]
+fn fallback_leaves_the_sibling_wav_alone() {
+    if tabpak::audio::find_tool("ffmpeg").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = fixtures();
+    let input = dir.path().join("song.au");
+    let wav = include_bytes!("../fixtures/file.wav");
+    let pcm = &wav[44..];
+    let mut au = b".snd".to_vec();
+    for field in [24, pcm.len() as u32, 3, 16000, 1] {
+        au.extend(field.to_be_bytes());
+    }
+    au.extend(
+        pcm.chunks_exact(2)
+            .flat_map(|sample| [sample[1], sample[0]]),
+    );
+    fs::write(&input, au).unwrap();
+    let sibling = dir.path().join("song.decoded.wav");
+    fs::write(&sibling, wav).unwrap();
+    let out = export(&fixtures, dir.path(), Source::File(input), 0.0, 0);
+    assert!(
+        matches!(fs::read(sibling), Ok(bytes) if bytes == wav),
+        "fallback changed the sibling WAV"
+    );
+    let baseline: Baseline = serde_json::from_str(include_str!("../baseline.json")).unwrap();
+    PackAudio::load(&out)
+        .unwrap()
+        .check(&baseline.stems["wav"])
+        .unwrap();
+}
+
+#[test]
+fn transcode_keeps_impulses_in_a_short_final_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = fixtures();
+    let wav = include_bytes!("../fixtures/file.wav");
+    let mut repeated = wav[..44].to_vec();
+    let data = wav[44..].repeat(3);
+    repeated[4..8].copy_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    repeated[40..44].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    repeated.extend(data);
+    let input = dir.path().join("repeated.wav");
+    fs::write(&input, repeated).unwrap();
+    let out = export(&fixtures, dir.path(), Source::File(input), 0.0, 0);
+    let mut baseline: Baseline = serde_json::from_str(include_str!("../baseline.json")).unwrap();
+    let expected = baseline.stems.get_mut("wav").unwrap();
+    let full = expected.get_mut("full").unwrap();
+    full.last_impulse = full.last_impulse.map(|frame| frame + 2 * full.frames);
+    full.frames *= 3;
+    PackAudio::load(&out).unwrap().check(expected).unwrap();
+
+    let opus = export(
+        &fixtures,
+        dir.path(),
+        Source::File(fixtures.join("0.opus")),
+        0.0,
+        0,
+    );
+    assert_eq!(
+        PackAudio::load(&opus).unwrap().stats()["full"],
+        baseline.stems["songsterr"]["lead"]
+    );
+}
+
+#[test]
+#[ignore = "times conversion of a generated WAV supplied by TABPAK_BENCH_WAV"]
+fn long_single_file_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = PathBuf::from(std::env::var_os("TABPAK_BENCH_WAV").unwrap());
+    let out = export(&fixtures(), dir.path(), Source::File(input), 0.0, 0);
+    assert_eq!(tabpak::feedpak::read_saved(&out).unwrap().seconds, 90.0);
 }
 
 #[test]
