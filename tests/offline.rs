@@ -311,6 +311,31 @@ fn offline_score_rejects_out_of_range_duration() {
 }
 
 #[test]
+fn offline_score_rejects_overflowing_duration_sum() {
+    for (case, feel, tied) in [("tied-sum", "off", true), ("swung-sum", "8th", false)] {
+        convert_score(
+            case,
+            |track| {
+                let measure = &mut track["measures"][0];
+                measure["tripletFeel"] = json!(feel);
+                let beats: Vec<_> = [4093, 4091, 4079, 4073, 4057, 4051]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, d)| {
+                        json!({"duration": [1, d], "notes": [{"string": 1, "fret": 3, "tie": tied && i != 0}]})
+                    })
+                    .collect();
+                measure["voices"] = json!([{"beats": beats}]);
+            },
+            |result| {
+                let error = result.unwrap_err();
+                assert!(error.contains("beat durations exceed the supported range"), "{error}");
+            },
+        );
+    }
+}
+
+#[test]
 fn offline_score_rejects_oversized_signature() {
     for (case, signature) in [("numerator", [65, 4]), ("denominator", [4, 65])] {
         convert_score(

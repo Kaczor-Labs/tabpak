@@ -30,9 +30,9 @@ fn timing_matches_songsterrs_player_on_the_golden_tabs() {
             wrong.push(format!("line {}: play order", number + 1));
             continue;
         }
-        let nominal: Vec<f64> = chart::walk(tab, &order).iter().map(|slot| slot.seconds).collect();
+        let nominal: Vec<f64> = chart::walk(tab, &order).unwrap().iter().map(|slot| slot.seconds).collect();
         let (starts, _) = chart::slot_times(&nominal, &[]);
-        let (built, _) = chart::build_chart(tab, &starts, "Guitar");
+        let (built, _) = chart::build_chart(tab, &starts, "Guitar").unwrap();
         let times: Vec<f64> = ["notes", "chords"].iter().flat_map(|k| built[*k].as_array().expect("a list")).map(|n| n["t"].as_f64().expect("a time")).collect();
         let (want_starts, want_notes) = (floats(&case["starts"]), floats(&case["notes"]));
         if starts.len() != want_starts.len() || starts.iter().zip(&want_starts).any(|(a, b)| (a - b).abs() > TOLERANCE) {
