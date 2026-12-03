@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use tabpak::convert::{self, Done, Kind, Step};
-use tabpak_desktop::ui::{App, Prefs, SIZE};
 use tabpak::{audio, feedpak, songsterr};
+use tabpak_desktop::ui::{App, Prefs, SIZE};
 
 fn shoot(out: &Path, name: &str, app: &mut App) {
     let mut harness = egui_kittest::Harness::builder()
@@ -21,7 +21,9 @@ fn shoot(out: &Path, name: &str, app: &mut App) {
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     let image = harness.render().expect("the frame renders");
-    image.save(out.join(format!("{name}.png"))).expect("the picture saves");
+    image
+        .save(out.join(format!("{name}.png")))
+        .expect("the picture saves");
     println!("{name}.png");
 }
 
@@ -31,14 +33,32 @@ fn main() {
     let songs = args.next().unwrap_or_default();
     std::fs::create_dir_all(&out).expect("the output folder");
     let Some(state) = args.next() else {
-        for state in ["1-empty", "2-search", "3-song", "4-converting", "5-done", "6-many-parts", "7-my-file", "8-failed"] {
+        for state in [
+            "1-empty",
+            "2-search",
+            "3-song",
+            "4-converting",
+            "5-done",
+            "6-many-parts",
+            "7-my-file",
+            "8-failed",
+        ] {
             let me = std::env::current_exe().expect("this program");
-            let ok = std::process::Command::new(me).arg(&out).arg(&songs).arg(state).status().is_ok_and(|s| s.success());
+            let ok = std::process::Command::new(me)
+                .arg(&out)
+                .arg(&songs)
+                .arg(state)
+                .status()
+                .is_ok_and(|s| s.success());
             assert!(ok, "{state} didn't draw");
         }
         return;
     };
-    let saved = if songs.is_empty() { Vec::new() } else { feedpak::list_saved(Path::new(&songs)) };
+    let saved = if songs.is_empty() {
+        Vec::new()
+    } else {
+        feedpak::list_saved(Path::new(&songs))
+    };
     let mut app = App::new(Prefs::default());
     app.show_saved(saved);
     let load = |id: u64| {
@@ -68,7 +88,9 @@ fn main() {
             popek(&mut app);
             app.set_sound(1);
             app.show_job_done(Done {
-                path: PathBuf::from("Popek - Bollywodzka Produkcja Pakistanskie Disco (Songsterr sound).feedpak"),
+                path: PathBuf::from(
+                    "Popek - Bollywodzka Produkcja Pakistanskie Disco (Songsterr sound).feedpak",
+                ),
                 parts: vec![("Electric Bass".into(), 959)],
                 seconds: 240.1,
                 audio: "Songsterr sound".into(),
@@ -81,7 +103,9 @@ fn main() {
         }
         "6-many-parts" => {
             let (song, cover) = load(455118);
-            app.set_query("https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s455118");
+            app.set_query(
+                "https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s455118",
+            );
             app.show_song(song, cover, None);
         }
         "7-my-file" => {

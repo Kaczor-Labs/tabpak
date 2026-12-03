@@ -29,7 +29,11 @@ fn icon() -> egui::IconData {
     match image::load_from_memory(include_bytes!("../../assets/icon.png")) {
         Ok(img) => {
             let img = img.to_rgba8();
-            egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+            egui::IconData {
+                width: img.width(),
+                height: img.height(),
+                rgba: img.into_raw(),
+            }
         }
         Err(_) => egui::IconData::default(),
     }
