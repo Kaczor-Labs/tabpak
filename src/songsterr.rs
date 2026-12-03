@@ -50,7 +50,8 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
             .take(MAX_BODY)
             .read_to_end(&mut plain)
             .map_err(|e| e.to_string())?;
-        if plain.len() as u64 == MAX_BODY && decoder.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+        if plain.len() as u64 == MAX_BODY && decoder.read(&mut [0]).map_err(|e| e.to_string())? != 0
+        {
             return Err(ureq::Error::BodyExceedsLimit(MAX_BODY).to_string());
         }
         return Ok(plain);
@@ -62,7 +63,10 @@ fn get_json(url: &str) -> Result<Value, String> {
     get_json_with(url, &http_get)
 }
 
-fn get_json_with(url: &str, get: &impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Value, String> {
+fn get_json_with(
+    url: &str,
+    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<Value, String> {
     serde_json::from_slice(&get(url)?).map_err(|e| e.to_string())
 }
 
@@ -75,11 +79,16 @@ pub fn song_id_of(text: &str) -> Option<u64> {
     if !t.contains("songsterr.com") {
         return None;
     }
-    let path = t.split(['?', '#']).next().unwrap_or(t).trim_end_matches('/');
+    let path = t
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(t)
+        .trim_end_matches('/');
     let tail = &path[path.rfind("-s")? + 2..];
     let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
     let rest = &tail[digits.len()..];
-    let track_suffix = rest.is_empty() || (rest.starts_with('t') && rest[1..].bytes().all(|b| b.is_ascii_digit()));
+    let track_suffix =
+        rest.is_empty() || (rest.starts_with('t') && rest[1..].bytes().all(|b| b.is_ascii_digit()));
     if digits.is_empty() || !track_suffix {
         return None;
     }
@@ -111,7 +120,9 @@ pub fn search(pattern: &str) -> Result<Vec<SearchHit>, String> {
     let mut query = String::new();
     for b in pattern.trim().bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => query.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                query.push(b as char)
+            }
             _ => query.push_str(&format!("%{b:02X}")),
         }
     }
@@ -143,7 +154,10 @@ pub fn meta(song_id: u64) -> Result<Value, String> {
     meta_with(song_id, &http_get)
 }
 
-pub(crate) fn meta_with(song_id: u64, get: &impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Value, String> {
+pub(crate) fn meta_with(
+    song_id: u64,
+    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<Value, String> {
     get_json_with(&format!("{API}/meta/{song_id}"), get)
 }
 
@@ -151,8 +165,16 @@ pub fn track(meta: &Value, index: usize) -> Result<Value, String> {
     track_with(meta, index, &http_get)
 }
 
-pub(crate) fn track_with(meta: &Value, index: usize, get: &impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Value, String> {
-    let (song, rev, image) = (&meta["songId"], &meta["revisionId"], meta["image"].as_str().unwrap_or(""));
+pub(crate) fn track_with(
+    meta: &Value,
+    index: usize,
+    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<Value, String> {
+    let (song, rev, image) = (
+        &meta["songId"],
+        &meta["revisionId"],
+        meta["image"].as_str().unwrap_or(""),
+    );
     get_json_with(&format!("{TAB_CDN}/{song}/{rev}/{image}/{index}.json"), get)
 }
 
@@ -161,7 +183,10 @@ pub fn videos(meta: &Value) -> Result<Vec<Value>, String> {
     videos_with(meta, &http_get)
 }
 
-pub(crate) fn videos_with(meta: &Value, get: &impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<Value>, String> {
+pub(crate) fn videos_with(
+    meta: &Value,
+    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<Vec<Value>, String> {
     let (song, rev) = (&meta["songId"], &meta["revisionId"]);
     let list = get_json_with(&format!("{API}/video-points/{song}/{rev}/list"), get)?;
     Ok(list.as_array().cloned().unwrap_or_default())
@@ -180,13 +205,22 @@ mod tests {
         assert_eq!(song_id_of("27"), Some(27));
         assert_eq!(song_id_of("master of puppets"), None);
         assert_eq!(song_id_of("https://example.com/x-s12"), None);
-        assert_eq!(song_id_of("https://www.songsterr.com/a/wsa/x-tab-s12abc"), None);
+        assert_eq!(
+            song_id_of("https://www.songsterr.com/a/wsa/x-tab-s12abc"),
+            None
+        );
     }
 
     #[test]
     fn instrument_from_link() {
-        assert_eq!(instrument_in_link("https://www.songsterr.com/a/wsa/x-bass-tab-s1"), Some("bass"));
-        assert_eq!(instrument_in_link("https://www.songsterr.com/a/wsa/x-tab-s1"), Some("guitar"));
+        assert_eq!(
+            instrument_in_link("https://www.songsterr.com/a/wsa/x-bass-tab-s1"),
+            Some("bass")
+        );
+        assert_eq!(
+            instrument_in_link("https://www.songsterr.com/a/wsa/x-tab-s1"),
+            Some("guitar")
+        );
         assert_eq!(instrument_in_link("403656"), None);
     }
 }

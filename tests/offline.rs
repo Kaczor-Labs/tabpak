@@ -329,7 +329,10 @@ fn offline_score_rejects_overflowing_duration_sum() {
             },
             |result| {
                 let error = result.unwrap_err();
-                assert!(error.contains("beat durations exceed the supported range"), "{error}");
+                assert!(
+                    error.contains("beat durations exceed the supported range"),
+                    "{error}"
+                );
             },
         );
     }

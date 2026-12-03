@@ -10,7 +10,11 @@ use crate::audio::{
     stems::{MixError, Processing},
 };
 use crate::chart::{self, Slot};
-use crate::feedpak::{self, CompressionMethod::{Deflated, Stored}, Entry};
+use crate::feedpak::{
+    self,
+    CompressionMethod::{Deflated, Stored},
+    Entry,
+};
 use crate::score::{self, Score, Track};
 use crate::songsterr;
 
@@ -81,8 +85,17 @@ impl Song {
     /// How long the song runs, and whether that is the recording's time (else it is the tab's own tempo).
     pub fn length(&self) -> (f64, bool) {
         let nominal: Vec<f64> = self.slots.iter().map(|s| s.seconds).collect();
-        match candidates(self, None).first().filter(|v| v.points.len() >= 2) {
-            Some(v) => (*chart::slot_times(&nominal, &v.points).0.last().unwrap_or(&self.seconds), true),
+        match candidates(self, None)
+            .first()
+            .filter(|v| v.points.len() >= 2)
+        {
+            Some(v) => (
+                *chart::slot_times(&nominal, &v.points)
+                    .0
+                    .last()
+                    .unwrap_or(&self.seconds),
+                true,
+            ),
             None => (self.seconds, false),
         }
     }
@@ -94,8 +107,17 @@ impl Song {
 
     /// The parts picked when a song opens: the kind asked for, else everything.
     pub fn parts_of(&self, kind: Option<Kind>) -> Vec<usize> {
-        let of_kind: Vec<usize> = self.parts.iter().filter(|p| Some(p.kind) == kind).map(|p| p.index).collect();
-        if of_kind.is_empty() { self.parts.iter().map(|p| p.index).collect() } else { of_kind }
+        let of_kind: Vec<usize> = self
+            .parts
+            .iter()
+            .filter(|p| Some(p.kind) == kind)
+            .map(|p| p.index)
+            .collect();
+        if of_kind.is_empty() {
+            self.parts.iter().map(|p| p.index).collect()
+        } else {
+            of_kind
+        }
     }
 }
 
@@ -105,7 +127,11 @@ fn is_fretted(track: &Value) -> bool {
 }
 
 fn fretted_tracks(meta: &Value) -> impl Iterator<Item = usize> + '_ {
-    meta["tracks"].as_array().into_iter().flatten().enumerate()
+    meta["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
         .filter_map(|(index, track)| is_fretted(track).then_some(index))
 }
 
@@ -116,19 +142,31 @@ fn part_names(meta: &Value, picked: &[usize]) -> Vec<String> {
         .iter()
         .map(|&i| {
             // a part the tabber left unnamed goes by its instrument
-            let named = |j: usize| Some(field(j, "name").trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| field(j, "instrument"));
+            let named = |j: usize| {
+                Some(field(j, "name").trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| field(j, "instrument"))
+            };
             let name = named(i);
-            let same: Vec<usize> = picked.iter().copied().filter(|&j| named(j) == name).collect();
+            let same: Vec<usize> = picked
+                .iter()
+                .copied()
+                .filter(|&j| named(j) == name)
+                .collect();
             if same.len() < 2 {
                 return name;
             }
-            let mut instruments: Vec<String> = same.iter().map(|&j| field(j, "instrument")).collect();
+            let mut instruments: Vec<String> =
+                same.iter().map(|&j| field(j, "instrument")).collect();
             instruments.sort();
             instruments.dedup();
             if instruments.len() > 1 {
                 format!("{name} ({})", field(i, "instrument"))
             } else {
-                format!("{name} {}", same.iter().position(|&j| j == i).unwrap_or(0) + 1)
+                format!(
+                    "{name} {}",
+                    same.iter().position(|&j| j == i).unwrap_or(0) + 1
+                )
             }
         })
         .collect()
@@ -160,11 +198,28 @@ pub(crate) fn load_song_with(
     }
     let (tracks, videos) = std::thread::scope(|scope| {
         let videos = scope.spawn(|| songsterr::videos_with(&meta, get));
-        let handles: Vec<_> = fretted.iter().map(|&i| scope.spawn({ let meta = &meta; move || songsterr::track_with(meta, i, get) })).collect();
-        let tracks: Vec<Result<Value, String>> = handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("the download stopped".into()))).collect();
+        let handles: Vec<_> = fretted
+            .iter()
+            .map(|&i| {
+                scope.spawn({
+                    let meta = &meta;
+                    move || songsterr::track_with(meta, i, get)
+                })
+            })
+            .collect();
+        let tracks: Vec<Result<Value, String>> = handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("the download stopped".into()))
+            })
+            .collect();
         (tracks, videos.join().unwrap_or_else(|_| Ok(Vec::new())))
     });
-    let tracks: Vec<Value> = tracks.into_iter().collect::<Result<_, _>>().map_err(offline)?;
+    let tracks: Vec<Value> = tracks
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .map_err(offline)?;
     let mut song = song_from(&meta, tracks, videos.unwrap_or_default())?;
     song.id = Some(song_id);
     Ok(song)
@@ -185,15 +240,30 @@ pub fn song_from(meta: &Value, tracks: Vec<Value>, videos: Vec<Value>) -> Result
     let score = Score {
         id: meta["songId"].to_string(),
         title: meta["title"].as_str().unwrap_or("Untitled").to_string(),
-        artist: meta["artist"].as_str().unwrap_or("Unknown artist").to_string(),
-        transcriber: meta["author"]["name"].as_str().unwrap_or("Songsterr").to_string(),
-        tracks: fretted.into_iter().zip(names).zip(tracks).map(|((id, name), data)| Track { id, name, data }).collect(),
+        artist: meta["artist"]
+            .as_str()
+            .unwrap_or("Unknown artist")
+            .to_string(),
+        transcriber: meta["author"]["name"]
+            .as_str()
+            .unwrap_or("Songsterr")
+            .to_string(),
+        tracks: fretted
+            .into_iter()
+            .zip(names)
+            .zip(tracks)
+            .map(|((id, name), data)| Track { id, name, data })
+            .collect(),
         sync: None,
     };
     song_from_document(score, Some(meta), videos)
 }
 
-fn song_from_document(score: Score, meta: Option<&Value>, videos: Vec<Value>) -> Result<Song, String> {
+fn song_from_document(
+    score: Score,
+    meta: Option<&Value>,
+    videos: Vec<Value>,
+) -> Result<Song, String> {
     let first = score.tracks.first().ok_or(if meta.is_none() {
         "The score has no guitar or bass part to convert. Add a guitar or bass track."
     } else {
@@ -203,14 +273,23 @@ fn song_from_document(score: Score, meta: Option<&Value>, videos: Vec<Value>) ->
     if let Some(points) = &score.sync
         && points.len() != order.len()
     {
-        return Err(format!("The score has {} sync times for {} played measures. Give each played measure one time.", points.len(), order.len()));
+        return Err(format!(
+            "The score has {} sync times for {} played measures. Give each played measure one time.",
+            points.len(),
+            order.len()
+        ));
     }
     let slots = chart::walk(&first.data, &order)?;
     let nominal: Vec<f64> = slots.iter().map(|s| s.seconds).collect();
     let (starts, _) = chart::slot_times(&nominal, &[]);
 
     let mut parts = Vec::new();
-    for Track { id: index, name, data: track } in score.tracks {
+    for Track {
+        id: index,
+        name,
+        data: track,
+    } in score.tracks
+    {
         let bass = songsterr::is_bass_program(track["instrumentId"].as_i64().unwrap_or(-1));
         let own_order = chart::unroll(&track);
         if own_order.len() != order.len() {
@@ -247,12 +326,24 @@ fn song_from_document(score: Score, meta: Option<&Value>, videos: Vec<Value>) ->
             Some(Video {
                 id: v["videoId"].as_str().filter(|s| !s.is_empty())?.to_string(),
                 feature: v["feature"].as_str().map(str::to_string),
-                points: v["points"].as_array().map(|p| p.iter().filter_map(Value::as_f64).collect()).unwrap_or_default(),
+                points: v["points"]
+                    .as_array()
+                    .map(|p| p.iter().filter_map(Value::as_f64).collect())
+                    .unwrap_or_default(),
             })
         })
         .collect();
-    let listed = meta.and_then(|m| m["tracks"].as_array()).map(Vec::as_slice).unwrap_or_default();
-    let synth = meta.and_then(|m| m["audios"]["current"]["hash"].as_str().or(m["audioV4"].as_str())).filter(|s| !s.is_empty());
+    let listed = meta
+        .and_then(|m| m["tracks"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let synth = meta
+        .and_then(|m| {
+            m["audios"]["current"]["hash"]
+                .as_str()
+                .or(m["audioV4"].as_str())
+        })
+        .filter(|s| !s.is_empty());
     Ok(Song {
         id: meta.and_then(|m| m["songId"].as_u64()),
         revision: meta.and_then(|m| m["revisionId"].as_i64()),
@@ -263,7 +354,9 @@ fn song_from_document(score: Score, meta: Option<&Value>, videos: Vec<Value>) ->
         videos,
         measures: order.len(),
         seconds: *starts.last().unwrap_or(&0.0),
-        sounding: (0..listed.len()).filter(|&i| !listed[i]["isEmpty"].as_bool().unwrap_or(false)).collect(),
+        sounding: (0..listed.len())
+            .filter(|&i| !listed[i]["isEmpty"].as_bool().unwrap_or(false))
+            .collect(),
         synth: synth.map(str::to_string),
         score_id: meta.is_none().then_some(score.id),
         sync: score.sync.unwrap_or_default(),
@@ -325,7 +418,11 @@ pub struct Done {
 /// How many of the places where a part's sound starts have a note of its chart there. Songsterr's sound trails
 /// its note by a few milliseconds, and leads it by up to 50 when the note slides in.
 fn notes_at(places: &[f64], times: &[f64]) -> usize {
-    let has_note = |t: f64| times.get(times.partition_point(|&n| n < t - 0.03)).is_some_and(|&n| n <= t + 0.06);
+    let has_note = |t: f64| {
+        times
+            .get(times.partition_point(|&n| n < t - 0.03))
+            .is_some_and(|&n| n <= t + 0.06)
+    };
     places.iter().filter(|&&t| has_note(t)).count()
 }
 
@@ -340,10 +437,19 @@ fn apart(places: usize, hits: usize, last_note: Option<f64>, last_sound: f64) ->
 fn candidates(song: &Song, wanted: Option<&str>) -> Vec<Video> {
     if let Some(id) = wanted {
         let known = song.videos.iter().find(|v| v.id == id).cloned();
-        return vec![known.unwrap_or(Video { id: id.to_string(), feature: None, points: Vec::new() })];
+        return vec![known.unwrap_or(Video {
+            id: id.to_string(),
+            feature: None,
+            points: Vec::new(),
+        })];
     }
     let mut list = song.videos.clone();
-    list.sort_by_key(|v| (v.feature.is_some(), (song.measures as i64 - v.points.len() as i64).abs()));
+    list.sort_by_key(|v| {
+        (
+            v.feature.is_some(),
+            (song.measures as i64 - v.points.len() as i64).abs(),
+        )
+    });
     list.dedup_by(|a, b| a.id == b.id);
     list
 }
@@ -358,8 +464,11 @@ fn songsterr_stems(
     get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync),
     report: &mut dyn FnMut(f32),
 ) -> Result<Vec<(usize, Vec<u8>)>, String> {
-    let (Some(id), Some(revision), Some(hash)) = (song.id, song.revision, song.synth.as_deref()) else {
-        return Err("Songsterr has no sound of its own for this tab. Use the recording instead.".into());
+    let (Some(id), Some(revision), Some(hash)) = (song.id, song.revision, song.synth.as_deref())
+    else {
+        return Err(
+            "Songsterr has no sound of its own for this tab. Use the recording instead.".into(),
+        );
     };
     let (tx, rx) = mpsc::channel();
     let total = song.sounding.len();
@@ -368,7 +477,9 @@ fn songsterr_stems(
             let tx = tx.clone();
             scope.spawn(move || {
                 for &track in song.sounding.iter().skip(lane).step_by(4) {
-                    let url = format!("https://audio4-1.songsterr.com/{id}/{revision}/{hash}/100/s/{track}.opus");
+                    let url = format!(
+                        "https://audio4-1.songsterr.com/{id}/{revision}/{hash}/100/s/{track}.opus"
+                    );
                     let _ = tx.send((track, get(&url)));
                 }
             });
@@ -379,7 +490,9 @@ fn songsterr_stems(
             report((done + 1) as f32 / total.max(1) as f32);
             match data {
                 Ok(data) => stems.push((track, data)),
-                Err(e) if song.parts.iter().any(|p| p.index == track) => return Err(stem_download_error(e)),
+                Err(e) if song.parts.iter().any(|p| p.index == track) => {
+                    return Err(stem_download_error(e));
+                }
                 Err(_) => {}
             }
         }
@@ -393,7 +506,11 @@ fn json_bytes(value: &Value) -> Vec<u8> {
 
 /// Convert the picked parts and write the feedpak. `report` gets each step and how far it is (0 to 1, or
 /// negative when there is no telling).
-pub fn convert(song: &Song, req: &Request, report: &mut dyn FnMut(Step, f32)) -> Result<Done, String> {
+pub fn convert(
+    song: &Song,
+    req: &Request,
+    report: &mut dyn FnMut(Step, f32),
+) -> Result<Done, String> {
     convert_with(song, req, &songsterr::http_get, report)
 }
 
@@ -431,13 +548,18 @@ fn convert_with_processing(
     if song.score_id.is_some() && !matches!(req.source, Source::File(_)) {
         return Err("A local score needs its own audio file. Use --audio <file>.".into());
     }
-    let picked: Vec<&Part> = song.parts.iter().filter(|p| req.parts.contains(&p.index)).collect();
+    let picked: Vec<&Part> = song
+        .parts
+        .iter()
+        .filter(|p| req.parts.contains(&p.index))
+        .collect();
     if picked.is_empty() {
         return Err("Pick at least one part.".into());
     }
     let nominal: Vec<f64> = song.slots.iter().map(|s| s.seconds).collect();
     let mut notes = Vec::new();
-    let scratch = tempfile::tempdir().map_err(|e| format!("Couldn't make a working folder ({e})."))?;
+    let scratch =
+        tempfile::tempdir().map_err(|e| format!("Couldn't make a working folder ({e})."))?;
 
     // 1. the audio
     report(Step::Audio, 0.0);
@@ -450,14 +572,23 @@ fn convert_with_processing(
             ("Songsterr sound".to_string(), "songsterr")
         }
         Source::File(path) => {
-            recording = Some(audio::prepare_for_pack(path, scratch.path()).map_err(|e| format!("That audio file didn't open: {e}. Pick an MP3, M4A, FLAC, WAV or OGG file."))?);
+            recording = Some(audio::prepare_for_pack(path, scratch.path()).map_err(|e| {
+                format!(
+                    "That audio file didn't open: {e}. Pick an MP3, M4A, FLAC, WAV or OGG file."
+                )
+            })?);
             video = candidates(song, None).into_iter().next();
             ("your file".to_string(), "file")
         }
         Source::Recording | Source::Video(_) => {
-            let wanted = if let Source::Video(id) = &req.source { Some(id.as_str()) } else { None };
+            let wanted = if let Source::Video(id) = &req.source {
+                Some(id.as_str())
+            } else {
+                None
+            };
             for v in candidates(song, wanted) {
-                match audio::download(&v.id, scratch.path(), &mut |f| report(Step::Audio, f * 0.9)) {
+                match audio::download(&v.id, scratch.path(), &mut |f| report(Step::Audio, f * 0.9))
+                {
                     Ok(path) => match audio::prepare_for_pack(&path, scratch.path()) {
                         Ok(audio) => {
                             recording = Some(audio);
@@ -471,22 +602,36 @@ fn convert_with_processing(
                 }
             }
             let Some(v) = &video else {
-                let why = if song.videos.is_empty() { "Songsterr has no video synced to this tab" } else { "None of this song's videos downloaded" };
-                return Err(format!("{why}. Use Songsterr's sound or your own audio file instead."));
+                let why = if song.videos.is_empty() {
+                    "Songsterr has no video synced to this tab"
+                } else {
+                    "None of this song's videos downloaded"
+                };
+                return Err(format!(
+                    "{why}. Use Songsterr's sound or your own audio file instead."
+                ));
             };
             (format!("YouTube {}", v.id), "youtube")
         }
     };
-    let points = video.as_ref().map_or(song.sync.as_slice(), |v| v.points.as_slice());
+    let points = video
+        .as_ref()
+        .map_or(song.sync.as_slice(), |v| v.points.as_slice());
 
     // 2. the notes on the audio
     report(Step::Sync, -1.0);
     let (mut starts, unsynced) = chart::slot_times(&nominal, points);
     if unsynced > 0 {
-        notes.push(format!("{unsynced} of {} measures have no sync point; they follow the tab's tempo.", song.measures));
+        notes.push(format!(
+            "{unsynced} of {} measures have no sync point; they follow the tab's tempo.",
+            song.measures
+        ));
     }
     if song.score_id.is_some() && points.is_empty() {
-        notes.push("The score has no sync times. The notes follow its tempo from the start of the file.".into());
+        notes.push(
+            "The score has no sync times. The notes follow its tempo from the start of the file."
+                .into(),
+        );
     } else if song.score_id.is_none() && points.is_empty() && req.source != Source::Songsterr {
         notes.push("Songsterr has no sync for this audio: the notes follow the tab's tempo from the start of the file.".into());
     } else if video.is_some() && matches!(req.source, Source::File(_)) && req.offset == 0.0 {
@@ -496,25 +641,42 @@ fn convert_with_processing(
 
     // 3. the pack
     report(Step::Pack, 0.0);
-    let guitar_ids = ["lead".to_string(), "rhythm".to_string()].into_iter().chain((3..).map(|k| format!("guitar{k}")));
-    let bass_ids = ["bass".to_string()].into_iter().chain((2..).map(|k| format!("bass{k}")));
+    let guitar_ids = ["lead".to_string(), "rhythm".to_string()]
+        .into_iter()
+        .chain((3..).map(|k| format!("guitar{k}")));
+    let bass_ids = ["bass".to_string()]
+        .into_iter()
+        .chain((2..).map(|k| format!("bass{k}")));
     let (mut guitar_ids, mut bass_ids) = (guitar_ids, bass_ids);
     let mut files = Vec::new();
     let (mut entries, mut done_parts, mut part_stems) = (Vec::new(), Vec::new(), Vec::new());
     for part in &picked {
-        let id = if part.kind == Kind::Bass { bass_ids.next() } else { guitar_ids.next() }.unwrap_or_default();
+        let id = if part.kind == Kind::Bass {
+            bass_ids.next()
+        } else {
+            guitar_ids.next()
+        }
+        .unwrap_or_default();
         let (chart, count) = chart::build_chart(&part.track, &starts, &part.name)?;
         let path = format!("arrangements/{id}.json");
         entries.push(json!({"id": id, "name": part.name, "type": part.kind.label(), "file": path, "tuning": chart["tuning"], "capo": chart["capo"]}));
         files.push(Entry::bytes(path, Deflated, json_bytes(&chart)));
         done_parts.push((part.name.clone(), count));
-        let mut times: Vec<f64> = ["notes", "chords"].iter().flat_map(|k| chart[*k].as_array().into_iter().flatten()).filter_map(|n| n["t"].as_f64()).collect();
+        let mut times: Vec<f64> = ["notes", "chords"]
+            .iter()
+            .flat_map(|k| chart[*k].as_array().into_iter().flatten())
+            .filter_map(|n| n["t"].as_f64())
+            .collect();
         times.sort_by(f64::total_cmp);
         part_stems.push((part.index, id, part.name.clone(), part.kind, times));
     }
     let tracks: Vec<&Value> = song.parts.iter().map(|p| &p.track).collect();
     let sections = chart::section_marks(&tracks, &song.order, &starts);
-    files.push(Entry::bytes("song_timeline.json", Deflated, json_bytes(&chart::timeline(&song.slots, &starts, sections))));
+    files.push(Entry::bytes(
+        "song_timeline.json",
+        Deflated,
+        json_bytes(&chart::timeline(&song.slots, &starts, sections)),
+    ));
 
     // stems: the recording alone, or each picked part, the rest of the band, and the whole mix
     let (mut in_step, mut out_of_step): (Option<(usize, usize)>, bool) = (None, false);
@@ -550,19 +712,37 @@ fn convert_with_processing(
             }));
         };
         for (index, id, name, kind, times) in &part_stems {
-            let Some(audio) = mix.parts.remove(index) else { continue };
+            let Some(audio) = mix.parts.remove(index) else {
+                continue;
+            };
             // the check: this part's notes against its own sound
             let places: Vec<f64> = audio.starts.into_iter().map(|t| t + req.offset).collect();
             let hits = notes_at(&places, times);
-            if apart(places.len(), hits, times.last().copied(), audio.last_sound + req.offset) {
-                let found = if places.len() > hits { format!("notes line up at {hits} of {} checked places", places.len()) } else { "its last note comes after the sound ends".to_string() };
+            if apart(
+                places.len(),
+                hits,
+                times.last().copied(),
+                audio.last_sound + req.offset,
+            ) {
+                let found = if places.len() > hits {
+                    format!("notes line up at {hits} of {} checked places", places.len())
+                } else {
+                    "its last note comes after the sound ends".to_string()
+                };
                 notes.insert(0, format!("{name} is out of step with Songsterr's sound: {found}. Use the recording for this song."));
                 out_of_step = true;
             }
-            in_step = Some((in_step.map_or(0, |(h, _)| h) + hits, in_step.map_or(0, |(_, p)| p) + places.len()));
+            in_step = Some((
+                in_step.map_or(0, |(h, _)| h) + hits,
+                in_step.map_or(0, |(_, p)| p) + places.len(),
+            ));
             // quickRS finds a part's own stem by "bass" or "guitar" in its id and name
             let word = kind.label();
-            let shown = if name.to_lowercase().contains(word) { name.clone() } else { format!("{name} ({word})") };
+            let shown = if name.to_lowercase().contains(word) {
+                name.clone()
+            } else {
+                format!("{name} ({word})")
+            };
             add_stem(id, &shown, true, audio.ogg);
         }
         if let Some(backing) = mix.backing {
@@ -581,14 +761,24 @@ fn convert_with_processing(
     if req.source == Source::Songsterr {
         fields.insert("album".into(), json!("Songsterr sound"));
     }
-    fields.insert("duration".into(), json!((seconds * 1000.0).round() / 1000.0));
-    fields.insert("authors".into(), json!([{"name": song.transcriber, "role": "transcriber"}]));
+    fields.insert(
+        "duration".into(),
+        json!((seconds * 1000.0).round() / 1000.0),
+    );
+    fields.insert(
+        "authors".into(),
+        json!([{"name": song.transcriber, "role": "transcriber"}]),
+    );
     fields.insert("arrangements".into(), Value::Array(entries));
     fields.insert("stems".into(), Value::Array(stem_entries));
     fields.insert("song_timeline".into(), json!("song_timeline.json"));
     let mut cover_ids: Vec<String> = video.iter().map(|v| v.id.clone()).collect();
     cover_ids.extend(candidates(song, None).into_iter().map(|v| v.id));
-    if let Some(cover) = cover_ids.iter().take(3).find_map(|id| audio::cover_with(id, get)) {
+    if let Some(cover) = cover_ids
+        .iter()
+        .take(3)
+        .find_map(|id| audio::cover_with(id, get))
+    {
         files.push(Entry::bytes("cover.jpg", Stored, cover));
         fields.insert("cover".into(), json!("cover.jpg"));
     }
@@ -598,15 +788,43 @@ fn convert_with_processing(
     } else {
         fields.insert("songsterr".into(), json!({"song_id": song.id, "revision_id": song.revision, "video_id": video_id, "audio": kind}));
     }
-    files.insert(0, Entry::bytes("manifest.yaml", Deflated, feedpak::yaml(&manifest).into_bytes()));
+    files.insert(
+        0,
+        Entry::bytes(
+            "manifest.yaml",
+            Deflated,
+            feedpak::yaml(&manifest).into_bytes(),
+        ),
+    );
 
-    std::fs::create_dir_all(&req.out_dir).map_err(|e| format!("Couldn't make the songs folder ({e}). Pick another folder."))?;
-    let suffix = if req.source == Source::Songsterr { " (Songsterr sound)" } else { "" };
-    let name = format!("{} - {}{suffix}.feedpak", feedpak::safe_name(&song.artist), feedpak::safe_name(&song.title));
+    std::fs::create_dir_all(&req.out_dir)
+        .map_err(|e| format!("Couldn't make the songs folder ({e}). Pick another folder."))?;
+    let suffix = if req.source == Source::Songsterr {
+        " (Songsterr sound)"
+    } else {
+        ""
+    };
+    let name = format!(
+        "{} - {}{suffix}.feedpak",
+        feedpak::safe_name(&song.artist),
+        feedpak::safe_name(&song.title)
+    );
     let path = req.out_dir.join(name);
-    feedpak::write_zip(&path, files).map_err(|e| format!("Couldn't write the song file ({e}). Check the songs folder and try again."))?;
+    feedpak::write_zip(&path, files).map_err(|e| {
+        format!("Couldn't write the song file ({e}). Check the songs folder and try again.")
+    })?;
     report(Step::Pack, 1.0);
-    Ok(Done { path, parts: done_parts, seconds, audio: label, points: points.len(), measures: song.measures, notes, in_step, out_of_step })
+    Ok(Done {
+        path,
+        parts: done_parts,
+        seconds,
+        audio: label,
+        points: points.len(),
+        measures: song.measures,
+        notes,
+        in_step,
+        out_of_step,
+    })
 }
 
 /// The folder songs go to unless the player picks another.
@@ -615,7 +833,10 @@ pub fn default_songs_dir() -> PathBuf {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// quickRS's settings file on this computer, when quickRS has run here.
@@ -629,18 +850,30 @@ pub fn quickrs_config() -> Option<PathBuf> {
 pub fn quickrs_knows(dir: &Path) -> Option<bool> {
     let config: Value = serde_json::from_slice(&std::fs::read(quickrs_config()?).ok()?).ok()?;
     let listed = config["library_dirs"].as_array()?;
-    Some(listed.iter().filter_map(Value::as_str).any(|d| Path::new(d) == dir))
+    Some(
+        listed
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|d| Path::new(d) == dir),
+    )
 }
 
 /// Add `dir` to the folders quickRS looks for songs in.
 pub fn quickrs_add(dir: &Path) -> Result<(), String> {
-    let path = quickrs_config().ok_or("quickRS isn't set up on this computer yet. Open it once, then try again.")?;
-    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let mut listed = config["library_dirs"].as_array().cloned().unwrap_or_default();
+    let path = quickrs_config()
+        .ok_or("quickRS isn't set up on this computer yet. Open it once, then try again.")?;
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let mut listed = config["library_dirs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     listed.push(json!(dir.to_string_lossy()));
     config["library_dirs"] = Value::Array(listed);
     let text = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
-    fastframe_file::write(&path, text).map_err(|e| format!("Couldn't change quickRS's settings ({e})."))
+    fastframe_file::write(&path, text)
+        .map_err(|e| format!("Couldn't change quickRS's settings ({e})."))
 }
 
 #[cfg(test)]
@@ -679,7 +912,8 @@ mod tests {
         offset: f64,
     ) -> Result<Done, String> {
         let reference_dir = tempfile::tempdir().unwrap();
-        let reference = stem_fixture_with(reference_dir.path(), stems, picked.clone(), offset, 1, None);
+        let reference =
+            stem_fixture_with(reference_dir.path(), stems, picked.clone(), offset, 1, None);
         let parallel = stem_fixture_with(dir, stems, picked, offset, 4, None);
         match (&reference, &parallel) {
             (Ok(a), Ok(b)) => assert_stem_parity(&a.path, &b.path),
@@ -704,11 +938,17 @@ mod tests {
         workers: usize,
         fault: Option<StemFault>,
     ) -> Result<Done, String> {
-        let fixture: Value = serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
+        let fixture: Value =
+            serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
         let mut meta = fixture["meta"].clone();
         let listed = meta["tracks"].as_array_mut().unwrap();
         listed.resize(stems.len(), json!({"instrumentId": 0}));
-        let song = song_from(&meta, fixture["tracks"].as_array().unwrap().clone(), Vec::new()).unwrap();
+        let song = song_from(
+            &meta,
+            fixture["tracks"].as_array().unwrap().clone(),
+            Vec::new(),
+        )
+        .unwrap();
         let cancelled = || matches!(fault, Some(StemFault::Cancel));
         let mut processing = Processing::new(&cancelled);
         processing.workers = std::num::NonZeroUsize::new(workers).unwrap();
@@ -717,10 +957,28 @@ mod tests {
             Some(StemFault::FullDisk) => Some(audio::stems::Fault::FullDisk),
             _ => None,
         };
-        convert_with_processing(&song, &Request { parts: picked, source: Source::Songsterr, out_dir: dir.into(), offset }, &|url| {
-            let index: usize = url.rsplit('/').next().unwrap().strip_suffix(".opus").unwrap().parse().unwrap();
-            stems[index].clone()
-        }, &mut |_, _| {}, &processing)
+        convert_with_processing(
+            &song,
+            &Request {
+                parts: picked,
+                source: Source::Songsterr,
+                out_dir: dir.into(),
+                offset,
+            },
+            &|url| {
+                let index: usize = url
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .strip_suffix(".opus")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                stems[index].clone()
+            },
+            &mut |_, _| {},
+            &processing,
+        )
     }
 
     fn damaged_opus() -> Vec<u8> {
@@ -743,7 +1001,9 @@ mod tests {
                 PacketWriteEndInfo::NormalPacket
             };
             let (serial, granule) = (packet.stream_serial(), packet.absgp_page());
-            writer.write_packet(packet.data.into_boxed_slice(), serial, end, granule).unwrap();
+            writer
+                .write_packet(packet.data.into_boxed_slice(), serial, end, granule)
+                .unwrap();
             index += 1;
         }
         assert!(index > 80);
@@ -756,7 +1016,9 @@ mod tests {
         std::fs::write(&sibling, b"other job").unwrap();
         let source = include_bytes!("../harness/fixtures/0.opus").to_vec();
         let mut stems = vec![Ok(source); 3];
-        let pack = stem_fixture_with(dir.path(), &stems, vec![0, 1], 0.0, 2, None).unwrap().path;
+        let pack = stem_fixture_with(dir.path(), &stems, vec![0, 1], 0.0, 2, None)
+            .unwrap()
+            .path;
         let previous = std::fs::read(&pack).unwrap();
         if fault.is_none() {
             stems[1] = Ok(damaged_opus());
@@ -798,10 +1060,17 @@ mod tests {
 
     fn assert_samples(actual: Pcm, expected: Pcm, id: &str) {
         assert_eq!(actual.rate, expected.rate, "{id} sample rate");
-        assert_eq!(actual.channels.len(), expected.channels.len(), "{id} channels");
+        assert_eq!(
+            actual.channels.len(),
+            expected.channels.len(),
+            "{id} channels"
+        );
         for (a, b) in actual.channels.iter().zip(&expected.channels) {
             assert_eq!(a.len(), b.len(), "{id} frames");
-            assert!(a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()), "{id} samples differ");
+            assert!(
+                a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{id} samples differ"
+            );
         }
     }
 
@@ -809,7 +1078,8 @@ mod tests {
         let open = |path| zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
         let (mut reference, mut parallel) = (open(reference), open(parallel));
         let stems = |pack: &zip::ZipArchive<std::fs::File>| {
-            pack.file_names().map(Result::unwrap)
+            pack.file_names()
+                .map(Result::unwrap)
                 .filter(|name| name.starts_with("stems/"))
                 .map(std::borrow::Cow::into_owned)
                 .collect::<std::collections::BTreeSet<_>>()
@@ -817,14 +1087,20 @@ mod tests {
         let names = stems(&reference);
         assert_eq!(names, stems(&parallel));
         for name in names {
-            assert_samples(read_stem(&mut parallel, &name), read_stem(&mut reference, &name), &name);
+            assert_samples(
+                read_stem(&mut parallel, &name),
+                read_stem(&mut reference, &name),
+                &name,
+            );
         }
     }
 
     fn assert_stem(path: &Path, id: &str, rate: u32, channels: Vec<Vec<f32>>) {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
         let actual = read_stem(&mut zip, &format!("stems/{id}.ogg"));
-        let expected = audio::decode_bytes(audio::encode_ogg(&Pcm { rate, channels }).unwrap(), "ogg").unwrap();
+        let expected =
+            audio::decode_bytes(audio::encode_ogg(&Pcm { rate, channels }).unwrap(), "ogg")
+                .unwrap();
         assert_eq!(actual.rate, rate);
         assert_samples(actual, expected, id);
     }
@@ -832,7 +1108,10 @@ mod tests {
     #[test]
     fn rejects_mixed_stem_rates() {
         let dir = tempfile::tempdir().unwrap();
-        let stems = [Ok(wav(8000, &[vec![0.4; 8000]])), Ok(wav(16000, &[vec![0.3; 16000]]))];
+        let stems = [
+            Ok(wav(8000, &[vec![0.4; 8000]])),
+            Ok(wav(16000, &[vec![0.3; 16000]])),
+        ];
         let error = stem_fixture(dir.path(), &stems, vec![0], 0.0).unwrap_err();
         assert!(error.contains("8000") && error.contains("16000"), "{error}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -867,11 +1146,18 @@ mod tests {
         let mut backing = vec![0.0; 66_500];
         backing[8000] = 0.4;
         backing[66_000] = 0.9;
-        let stems = [Ok(wav(8000, &[lead.clone()])), Ok(wav(8000, &[backing.clone()]))];
+        let stems = [
+            Ok(wav(8000, &[lead.clone()])),
+            Ok(wav(8000, &[backing.clone()])),
+        ];
         let done = stem_fixture(dir.path(), &stems, vec![0], 0.0).unwrap();
         assert_eq!(done.seconds, 67_100.0 / 8000.0);
         let gain = 0.98 / 1.8;
-        let full: Vec<_> = lead.iter().enumerate().map(|(i, x)| (x + backing.get(i).unwrap_or(&0.0)) * gain).collect();
+        let full: Vec<_> = lead
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (x + backing.get(i).unwrap_or(&0.0)) * gain)
+            .collect();
         lead.iter_mut().for_each(|x| *x *= gain);
         backing.iter_mut().for_each(|x| *x *= gain);
         assert_stem(&done.path, "lead", 8000, vec![lead]);
@@ -914,7 +1200,10 @@ mod tests {
     #[test]
     fn failed_listed_stem_is_fatal_even_unpicked_and_other_failures_are_ignored() {
         let valid = Ok(wav(8000, &[vec![0.5; 8000]]));
-        for failure in [Err("synthetic fetch failure".into()), Ok(b"invalid audio".to_vec())] {
+        for failure in [
+            Err("synthetic fetch failure".into()),
+            Ok(b"invalid audio".to_vec()),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let stems = [valid.clone(), failure.clone()];
             for picked in [vec![0], vec![0, 1]] {
@@ -962,7 +1251,9 @@ mod tests {
             let mut connections_for_three = 0;
             while responses.peek().is_some() {
                 let (socket, _) = listener.accept().unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 accepted += 1;
                 let mut reader = BufReader::new(socket);
                 while let Some(&(index, (status, body))) = responses.peek() {
@@ -1021,7 +1312,13 @@ mod tests {
         ]});
         assert_eq!(
             part_names(&meta, &[0, 1, 2, 3, 4]),
-            ["Electric Guitar (Distortion Guitar)", "Electric Guitar (Overdriven Guitar)", "Bass 1", "Bass 2", "Lead"]
+            [
+                "Electric Guitar (Distortion Guitar)",
+                "Electric Guitar (Overdriven Guitar)",
+                "Bass 1",
+                "Bass 2",
+                "Lead"
+            ]
         );
     }
 
@@ -1040,7 +1337,11 @@ mod tests {
         let guitar = json!({"instrumentId": 30, "tuning": [64, 59, 55, 50, 45, 40]});
         assert!(is_fretted(&guitar));
         assert!(!is_fretted(&json!({"instrumentId": 1024, "tuning": []})));
-        assert!(!is_fretted(&json!({"instrumentId": 30, "tuning": [64, 59, 55, 50, 45, 40], "isEmpty": true})));
-        assert!(!is_fretted(&json!({"instrumentId": 16, "tuning": [64, 59, 55, 50]})));
+        assert!(!is_fretted(
+            &json!({"instrumentId": 30, "tuning": [64, 59, 55, 50, 45, 40], "isEmpty": true})
+        ));
+        assert!(!is_fretted(
+            &json!({"instrumentId": 16, "tuning": [64, 59, 55, 50]})
+        ));
     }
 }

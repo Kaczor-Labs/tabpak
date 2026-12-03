@@ -33,17 +33,26 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { songs_dir: convert::default_songs_dir(), sound: 0 }
+        Prefs {
+            songs_dir: convert::default_songs_dir(),
+            sound: 0,
+        }
     }
 }
 
 fn prefs_file() -> Option<PathBuf> {
-    Some(fastframe_dirs::Dirs::platform("", "", "Tabpak")?.config.join("prefs.json"))
+    Some(
+        fastframe_dirs::Dirs::platform("", "", "Tabpak")?
+            .config
+            .join("prefs.json"),
+    )
 }
 
 impl Prefs {
     pub fn load() -> Prefs {
-        let saved: Option<Value> = prefs_file().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok());
+        let saved: Option<Value> = prefs_file()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok());
         let mut prefs = Prefs::default();
         if let Some(saved) = saved {
             if let Some(dir) = saved["songs_dir"].as_str().filter(|d| !d.is_empty()) {
@@ -57,7 +66,8 @@ impl Prefs {
     fn save(&self) {
         if let Some(file) = prefs_file() {
             let text = json!({"songs_dir": self.songs_dir.to_string_lossy(), "sound": self.sound});
-            let _ = fastframe_file::write(&file, serde_json::to_vec_pretty(&text).unwrap_or_default());
+            let _ =
+                fastframe_file::write(&file, serde_json::to_vec_pretty(&text).unwrap_or_default());
         }
     }
 }
@@ -178,13 +188,19 @@ fn open_path(path: &Path, reveal: bool) {
     } else {
         std::process::Command::new("xdg-open")
     };
-    let target = if reveal && !cfg!(target_os = "macos") { path.parent().unwrap_or(path) } else { path };
+    let target = if reveal && !cfg!(target_os = "macos") {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
     let _ = cmd.arg(target).spawn();
 }
 
 fn open_quickrs() {
     let _ = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").args(["-a", "quickRS"]).spawn()
+        std::process::Command::new("open")
+            .args(["-a", "quickRS"])
+            .spawn()
     } else {
         std::process::Command::new("quickrs").spawn()
     };
@@ -199,15 +215,39 @@ fn texture(ctx: &egui::Context, name: &str, jpeg: &[u8]) -> Option<egui::Texture
 
 /// A section's label, in quickRS's small capitals.
 fn caption(p: &egui::Painter, s: &str, at: Pos2) {
-    text::caps(p, &s.to_uppercase(), at, 11.0, t().caption, Align2::LEFT_TOP, None);
+    text::caps(
+        p,
+        &s.to_uppercase(),
+        at,
+        11.0,
+        t().caption,
+        Align2::LEFT_TOP,
+        None,
+    );
 }
 
 fn side_caption(p: &egui::Painter, s: &str, at: Pos2) {
-    text::caps(p, &s.to_uppercase(), at, 10.0, t().caption, Align2::LEFT_TOP, None);
+    text::caps(
+        p,
+        &s.to_uppercase(),
+        at,
+        10.0,
+        t().caption,
+        Align2::LEFT_TOP,
+        None,
+    );
 }
 
 /// `s` on one line of `max_w`: what doesn't fit is cut from the middle, so names that differ at the end stay apart.
-fn line_mid(p: &egui::Painter, s: &str, at: Pos2, size: f32, weight: u16, color: Color32, max_w: f32) -> Rect {
+fn line_mid(
+    p: &egui::Painter,
+    s: &str,
+    at: Pos2,
+    size: f32,
+    weight: u16,
+    color: Color32,
+    max_w: f32,
+) -> Rect {
     let st = Style::new(size, weight, color);
     let chars: Vec<char> = s.chars().collect();
     let mut shown = s.to_string();
@@ -216,7 +256,14 @@ fn line_mid(p: &egui::Painter, s: &str, at: Pos2, size: f32, weight: u16, color:
         cut += 1;
         let keep = chars.len() - cut;
         let head = keep * 3 / 5;
-        shown = format!("{}\u{2026}{}", chars[..head].iter().collect::<String>().trim_end(), chars[chars.len() - (keep - head)..].iter().collect::<String>().trim_start());
+        shown = format!(
+            "{}\u{2026}{}",
+            chars[..head].iter().collect::<String>().trim_end(),
+            chars[chars.len() - (keep - head)..]
+                .iter()
+                .collect::<String>()
+                .trim_start()
+        );
     }
     text::draw(p, &shown, at, Align2::LEFT_TOP, st, None)
 }
@@ -226,9 +273,24 @@ fn part_label(name: &str) -> String {
     name.replace(" | ", " / ")
 }
 
-fn line(p: &egui::Painter, s: &str, at: Pos2, size: f32, weight: u16, color: Color32, max_w: f32) -> Rect {
+fn line(
+    p: &egui::Painter,
+    s: &str,
+    at: Pos2,
+    size: f32,
+    weight: u16,
+    color: Color32,
+    max_w: f32,
+) -> Rect {
     let st = Style::new(size, weight, color);
-    text::draw(p, &text::fit(p.ctx(), s, st, max_w), at, Align2::LEFT_TOP, st, None)
+    text::draw(
+        p,
+        &text::fit(p.ctx(), s, st, max_w),
+        at,
+        Align2::LEFT_TOP,
+        st,
+        None,
+    )
 }
 
 /// Lines of `s` wrapped to `max_w`, drawn from `at`; returns the y under them.
@@ -270,14 +332,30 @@ fn density_strip(p: &egui::Painter, rect: Rect, density: &[f32], lit: bool) {
     let bars = ((rect.width() / 3.0) as usize).max(1);
     let color = if lit { th.accent } else { th.text_3 };
     for b in 0..bars {
-        let (from, to) = (b * density.len() / bars, ((b + 1) * density.len() / bars).max(b * density.len() / bars + 1));
-        let level = density.get(from..to.min(density.len())).unwrap_or(&[]).iter().copied().fold(0.0f32, f32::max);
+        let (from, to) = (
+            b * density.len() / bars,
+            ((b + 1) * density.len() / bars).max(b * density.len() / bars + 1),
+        );
+        let level = density
+            .get(from..to.min(density.len()))
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
         let x = rect.min.x + b as f32 * 3.0;
         if level <= 0.0 {
-            p.rect_filled(Rect::from_min_size(pos2(x, rect.max.y - 1.0), vec2(2.0, 1.0)), 0.0, th.unlit);
+            p.rect_filled(
+                Rect::from_min_size(pos2(x, rect.max.y - 1.0), vec2(2.0, 1.0)),
+                0.0,
+                th.unlit,
+            );
         } else {
             let h = (rect.height() * (0.25 + 0.75 * level)).round();
-            p.rect_filled(Rect::from_min_size(pos2(x, rect.max.y - h), vec2(2.0, h)), 1.0, color);
+            p.rect_filled(
+                Rect::from_min_size(pos2(x, rect.max.y - h), vec2(2.0, h)),
+                1.0,
+                color,
+            );
         }
     }
 }
@@ -323,7 +401,12 @@ impl App {
         if song.videos.is_empty() && self.prefs.sound == 0 && song.has_songsterr_sound() {
             self.prefs.sound = 1;
         }
-        self.stage = Stage::Song(Box::new(Loaded { song, picked, cover_jpeg: cover, cover: None }));
+        self.stage = Stage::Song(Box::new(Loaded {
+            song,
+            picked,
+            cover_jpeg: cover,
+            cover: None,
+        }));
         self.parts_scroll = 0.0;
         self.drop_job();
     }
@@ -375,7 +458,11 @@ impl App {
         let (tx, ticket, ctx) = (self.tx.clone(), self.ticket, ctx.clone());
         std::thread::spawn(move || {
             let found = convert::load_song(song_id).map(|song| {
-                let cover = song.videos.iter().take(3).find_map(|v| tabpak::audio::cover(&v.id));
+                let cover = song
+                    .videos
+                    .iter()
+                    .take(3)
+                    .find_map(|v| tabpak::audio::cover(&v.id));
                 (song, cover)
             });
             let _ = tx.send(Msg::Song(ticket, found));
@@ -416,7 +503,9 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
-        let (Stage::Song(loaded), Some(source)) = (&self.stage, self.source()) else { return };
+        let (Stage::Song(loaded), Some(source)) = (&self.stage, self.source()) else {
+            return;
+        };
         let offset = match offset_seconds(&source, &self.offset_ms) {
             Ok(offset) => offset,
             Err(error) => {
@@ -424,8 +513,20 @@ impl App {
                 return;
             }
         };
-        let parts = loaded.song.parts.iter().zip(&loaded.picked).filter(|(_, on)| **on).map(|(p, _)| p.index).collect();
-        let req = Request { parts, source, out_dir: self.prefs.songs_dir.clone(), offset };
+        let parts = loaded
+            .song
+            .parts
+            .iter()
+            .zip(&loaded.picked)
+            .filter(|(_, on)| **on)
+            .map(|(p, _)| p.index)
+            .collect();
+        let req = Request {
+            parts,
+            source,
+            out_dir: self.prefs.songs_dir.clone(),
+            offset,
+        };
         let song = loaded.song.clone();
         let ticket = self.begin_job();
         self.prefs.save();
@@ -446,7 +547,9 @@ impl App {
                 Msg::Hits(ticket, found) if ticket == self.ticket => {
                     self.stage = match found {
                         Ok(hits) => Stage::Hits(hits),
-                        Err(e) => Stage::Failed(format!("Songsterr didn't answer ({e}). Check the connection and try again.")),
+                        Err(e) => Stage::Failed(format!(
+                            "Songsterr didn't answer ({e}). Check the connection and try again."
+                        )),
                     }
                 }
                 Msg::Song(ticket, found) if ticket == self.ticket => match found {
@@ -476,7 +579,8 @@ impl App {
                     self.refresh_saved(ctx);
                 }
                 Msg::Saved(saved) => {
-                    self.covers.retain(|path, _| saved.iter().any(|s| &s.path == path));
+                    self.covers
+                        .retain(|path, _| saved.iter().any(|s| &s.path == path));
                     self.saved = saved;
                 }
             }
@@ -507,27 +611,56 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(full, 0.0, th.base);
 
-        let side = Rect::from_min_size(full.min + vec2(PAD, PAD), vec2(SIDE, full.height() - 2.0 * PAD));
-        let main = Rect::from_min_max(pos2(side.max.x + 32.0, full.min.y + PAD), full.max - vec2(PAD, PAD));
+        let side = Rect::from_min_size(
+            full.min + vec2(PAD, PAD),
+            vec2(SIDE, full.height() - 2.0 * PAD),
+        );
+        let main = Rect::from_min_max(
+            pos2(side.max.x + 32.0, full.min.y + PAD),
+            full.max - vec2(PAD, PAD),
+        );
         self.sidebar(ui, &p, side);
 
         // the title and the field
         let (x0, w) = (main.min.x, main.width());
         let mut y = main.min.y + 4.0;
-        line(&p, "Add a song from Songsterr", pos2(x0, y), 28.0, 800, th.text, w);
+        line(
+            &p,
+            "Add a song from Songsterr",
+            pos2(x0, y),
+            28.0,
+            800,
+            th.text,
+            w,
+        );
         y += 50.0;
         let paste_w = widgets::button_width(&ctx, "Paste", "Ctrl V", 14.0, false) + 20.0;
         let field = Rect::from_min_size(pos2(x0, y), vec2(w - paste_w - 14.0, 52.0));
         paint::inset(&p, field, Some(26.0), 3.0, Fill::Base);
-        icons::icon(&p, Icon::Search, pos2(field.min.x + 28.0, field.center().y), 16.0, th.caption);
+        icons::icon(
+            &p,
+            Icon::Search,
+            pos2(field.min.x + 28.0, field.center().y),
+            16.0,
+            th.caption,
+        );
         let edit = egui::TextEdit::singleline(&mut self.query)
             .id(egui::Id::new("query"))
             .frame(egui::Frame::NONE)
             .font(egui::FontId::new(15.0, text::family(500)))
             .text_color(th.text)
-            .hint_text(egui::RichText::new("Paste a Songsterr link, or type a song or artist").color(th.caption))
+            .hint_text(
+                egui::RichText::new("Paste a Songsterr link, or type a song or artist")
+                    .color(th.caption),
+            )
             .desired_width(field.width() - 76.0);
-        let answer = ui.put(Rect::from_min_size(pos2(field.min.x + 50.0, field.center().y - 11.0), vec2(field.width() - 76.0, 22.0)), edit);
+        let answer = ui.put(
+            Rect::from_min_size(
+                pos2(field.min.x + 50.0, field.center().y - 11.0),
+                vec2(field.width() - 76.0, 22.0),
+            ),
+            edit,
+        );
         let now = ctx.input(|i| i.time);
         if answer.changed() {
             self.typed_at = now;
@@ -535,12 +668,39 @@ impl App {
         let entered = answer.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let paste = Rect::from_min_size(pos2(field.max.x + 14.0, y), vec2(paste_w, 52.0));
         let pasted = if ctx.memory(|m| m.focused().is_none()) {
-            ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(text) = e { Some(text.clone()) } else { None }))
+            ctx.input(|i| {
+                i.events.iter().find_map(|e| {
+                    if let egui::Event::Paste(text) = e {
+                        Some(text.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
         } else {
             None
         };
-        let clicked = widgets::button(ui, paste, "paste", "Paste", "Ctrl V", ButtonStyle { r: Some(26.0), ..ButtonStyle::default() }).clicked();
-        let clip = pasted.or_else(|| if clicked { arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok() } else { None });
+        let clicked = widgets::button(
+            ui,
+            paste,
+            "paste",
+            "Paste",
+            "Ctrl V",
+            ButtonStyle {
+                r: Some(26.0),
+                ..ButtonStyle::default()
+            },
+        )
+        .clicked();
+        let clip = pasted.or_else(|| {
+            if clicked {
+                arboard::Clipboard::new()
+                    .and_then(|mut c| c.get_text())
+                    .ok()
+            } else {
+                None
+            }
+        });
         if let Some(clip) = clip {
             self.query = clip.trim().to_string();
             self.ask(&ctx);
@@ -561,11 +721,28 @@ impl App {
         let inner = stage.shrink(26.0);
         match &self.stage {
             Stage::Empty => self.empty(&p, inner),
-            Stage::Searching => notice(&p, inner, Icon::Search, th.accent, "Looking on Songsterr\u{2026}", ""),
-            Stage::Loading => notice(&p, inner, Icon::Music, th.accent, "Reading the tab\u{2026}", "Every guitar and bass part, and the videos synced to it."),
+            Stage::Searching => notice(
+                &p,
+                inner,
+                Icon::Search,
+                th.accent,
+                "Looking on Songsterr\u{2026}",
+                "",
+            ),
+            Stage::Loading => notice(
+                &p,
+                inner,
+                Icon::Music,
+                th.accent,
+                "Reading the tab\u{2026}",
+                "Every guitar and bass part, and the videos synced to it.",
+            ),
             Stage::Failed(why) => {
                 // the first sentence says what happened, the rest how to go on
-                let (what, next) = why.split_once(". ").map(|(a, b)| (format!("{a}."), b)).unwrap_or((why.clone(), ""));
+                let (what, next) = why
+                    .split_once(". ")
+                    .map(|(a, b)| (format!("{a}."), b))
+                    .unwrap_or((why.clone(), ""));
                 notice(&p, inner, Icon::X, th.miss, &what, next);
             }
             Stage::Hits(_) => self.hits(ui, &p, inner),
@@ -576,66 +753,178 @@ impl App {
 
     fn empty(&self, p: &egui::Painter, r: Rect) {
         let th = t();
-        line(p, "Three steps to a new song in quickRS", r.min, 20.0, 800, th.text, r.width());
+        line(
+            p,
+            "Three steps to a new song in quickRS",
+            r.min,
+            20.0,
+            800,
+            th.text,
+            r.width(),
+        );
         let steps = [
-            ("1", "Find the song", "Paste its link from songsterr.com, or type its name above and pick it from the list."),
-            ("2", "Pick the sound and your parts", "The real recording from YouTube, or Songsterr's own playback with your instrument on a track you can mute."),
-            ("3", "Press Convert", "The song lands in your songs folder as a feedpak. quickRS shows it the next time it looks."),
+            (
+                "1",
+                "Find the song",
+                "Paste its link from songsterr.com, or type its name above and pick it from the list.",
+            ),
+            (
+                "2",
+                "Pick the sound and your parts",
+                "The real recording from YouTube, or Songsterr's own playback with your instrument on a track you can mute.",
+            ),
+            (
+                "3",
+                "Press Convert",
+                "The song lands in your songs folder as a feedpak. quickRS shows it the next time it looks.",
+            ),
         ];
         let mut y = r.min.y + 48.0;
         for (n, title, about) in steps {
             let row = Rect::from_min_size(pos2(r.min.x, y), vec2(r.width(), 78.0));
             paint::inset(p, row, Some(16.0), 3.0, Fill::Base);
-            text::draw(p, n, pos2(row.min.x + 30.0, row.center().y), Align2::CENTER_CENTER, Style::new(22.0, 800, th.accent), None);
-            line(p, title, pos2(row.min.x + 60.0, row.min.y + 16.0), 15.0, 800, th.text, row.width() - 80.0);
-            line(p, about, pos2(row.min.x + 60.0, row.min.y + 42.0), 12.0, 500, th.caption, row.width() - 80.0);
+            text::draw(
+                p,
+                n,
+                pos2(row.min.x + 30.0, row.center().y),
+                Align2::CENTER_CENTER,
+                Style::new(22.0, 800, th.accent),
+                None,
+            );
+            line(
+                p,
+                title,
+                pos2(row.min.x + 60.0, row.min.y + 16.0),
+                15.0,
+                800,
+                th.text,
+                row.width() - 80.0,
+            );
+            line(
+                p,
+                about,
+                pos2(row.min.x + 60.0, row.min.y + 42.0),
+                12.0,
+                500,
+                th.caption,
+                row.width() - 80.0,
+            );
             y += 92.0;
         }
         if !self.has_ytdlp {
             let needs = "Real recordings need yt-dlp (in Terminal: brew install yt-dlp). Songsterr's sound works without it.";
-            line(p, needs, pos2(r.min.x, y + 6.0), 12.0, 500, th.caption, r.width());
+            line(
+                p,
+                needs,
+                pos2(r.min.x, y + 6.0),
+                12.0,
+                500,
+                th.caption,
+                r.width(),
+            );
         }
     }
 
     fn hits(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect) {
         let th = t();
         let have: Vec<u64> = self.saved.iter().filter_map(|s| s.song_id).collect();
-        let Stage::Hits(hits) = &self.stage else { return };
+        let Stage::Hits(hits) = &self.stage else {
+            return;
+        };
         if hits.is_empty() {
-            notice(p, r, Icon::Search, th.caption, "Nothing on Songsterr by that name", "Check the spelling, or paste the song's link instead.");
+            notice(
+                p,
+                r,
+                Icon::Search,
+                th.caption,
+                "Nothing on Songsterr by that name",
+                "Check the spelling, or paste the song's link instead.",
+            );
             return;
         }
         let row_h = 40.0;
         let rows = (((r.height() - 28.0) / row_h) as usize).min(hits.len());
-        let found = if rows < hits.len() { format!("The first {rows} of {} songs on Songsterr", hits.len()) } else { format!("{} song{} on Songsterr", hits.len(), if hits.len() == 1 { "" } else { "s" }) };
+        let found = if rows < hits.len() {
+            format!("The first {rows} of {} songs on Songsterr", hits.len())
+        } else {
+            format!(
+                "{} song{} on Songsterr",
+                hits.len(),
+                if hits.len() == 1 { "" } else { "s" }
+            )
+        };
         caption(p, &found, r.min);
         let mut chosen = None;
         for (i, hit) in hits.iter().take(rows).enumerate() {
-            let row = Rect::from_min_size(pos2(r.min.x - 10.0, r.min.y + 26.0 + i as f32 * row_h), vec2(r.width() + 20.0, row_h));
+            let row = Rect::from_min_size(
+                pos2(r.min.x - 10.0, r.min.y + 26.0 + i as f32 * row_h),
+                vec2(r.width() + 20.0, row_h),
+            );
             let resp = widgets::interact(ui, row, ("hit", i), Sense::click());
             if resp.hovered() {
                 paint::rrect(p, row.shrink2(vec2(0.0, 2.0)), 12.0, th.base_hi);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             } else if i > 0 {
-                p.rect_filled(Rect::from_min_size(pos2(r.min.x, row.min.y), vec2(r.width(), 1.0)), 0.0, th.divider);
+                p.rect_filled(
+                    Rect::from_min_size(pos2(r.min.x, row.min.y), vec2(r.width(), 1.0)),
+                    0.0,
+                    th.divider,
+                );
             }
-            line(p, &hit.title, pos2(r.min.x, row.min.y + 4.0), 14.0, 700, th.text, r.width() - 270.0);
-            line(p, &hit.artist, pos2(r.min.x, row.min.y + 22.0), 11.0, 500, th.caption, r.width() - 270.0);
+            line(
+                p,
+                &hit.title,
+                pos2(r.min.x, row.min.y + 4.0),
+                14.0,
+                700,
+                th.text,
+                r.width() - 270.0,
+            );
+            line(
+                p,
+                &hit.artist,
+                pos2(r.min.x, row.min.y + 22.0),
+                11.0,
+                500,
+                th.caption,
+                r.width() - 270.0,
+            );
             let mut x = r.max.x;
             for (label, has) in [("Bass", hit.has_bass), ("Guitar", hit.has_guitar)] {
                 let wd = text::width(ui.ctx(), label, Style::new(11.0, 700, th.text_2)) + 18.0;
                 if has {
-                    let chip = Rect::from_min_size(pos2(x - wd, row.center().y - 11.0), vec2(wd, 22.0));
+                    let chip =
+                        Rect::from_min_size(pos2(x - wd, row.center().y - 11.0), vec2(wd, 22.0));
                     paint::inset(p, chip, Some(8.0), 2.0, Fill::Base);
-                    text::draw(p, label, chip.center(), Align2::CENTER_CENTER, Style::new(11.0, 700, th.text_2), None);
+                    text::draw(
+                        p,
+                        label,
+                        chip.center(),
+                        Align2::CENTER_CENTER,
+                        Style::new(11.0, 700, th.text_2),
+                        None,
+                    );
                 }
                 x -= wd + 8.0;
             }
             if have.contains(&hit.song_id) {
                 let st = Style::new(11.0, 700, th.hit);
                 let wd = text::width(ui.ctx(), "In your songs", st);
-                text::draw(p, "In your songs", pos2(x - 6.0, row.center().y), Align2::RIGHT_CENTER, st, None);
-                icons::icon(p, Icon::Check, pos2(x - wd - 18.0, row.center().y), 12.0, th.hit);
+                text::draw(
+                    p,
+                    "In your songs",
+                    pos2(x - 6.0, row.center().y),
+                    Align2::RIGHT_CENTER,
+                    st,
+                    None,
+                );
+                icons::icon(
+                    p,
+                    Icon::Check,
+                    pos2(x - wd - 18.0, row.center().y),
+                    12.0,
+                    th.hit,
+                );
             }
             if resp.clicked() {
                 chosen = Some(hit.song_id);
@@ -650,7 +939,9 @@ impl App {
         let th = t();
         let ctx = ui.ctx().clone();
         let running = matches!(self.job, Job::Running(..));
-        let Stage::Song(loaded) = &mut self.stage else { return };
+        let Stage::Song(loaded) = &mut self.stage else {
+            return;
+        };
 
         // the song
         let art = Rect::from_min_size(r.min, vec2(132.0, 132.0));
@@ -665,70 +956,189 @@ impl App {
         let (tx, tw) = (art.max.x + 24.0, r.max.x - art.max.x - 24.0);
         caption(p, "Songsterr tab", pos2(tx, r.min.y + 6.0));
         // a long title steps down in size before it is cut
-        let size = [34.0, 28.0, 23.0].into_iter().find(|s| text::width(&ctx, &song.title, Style::new(*s, 800, th.text)) <= tw).unwrap_or(23.0);
-        line(p, &song.title, pos2(tx, r.min.y + 26.0 + (34.0 - size) * 0.6), size, 800, th.text, tw);
+        let size = [34.0, 28.0, 23.0]
+            .into_iter()
+            .find(|s| text::width(&ctx, &song.title, Style::new(*s, 800, th.text)) <= tw)
+            .unwrap_or(23.0);
+        line(
+            p,
+            &song.title,
+            pos2(tx, r.min.y + 26.0 + (34.0 - size) * 0.6),
+            size,
+            800,
+            th.text,
+            tw,
+        );
         let (seconds, real) = song.length();
-        let about = format!("{}  \u{00b7}  {}{}  \u{00b7}  {} measures  \u{00b7}  tabbed by {}", song.artist, clock(seconds), if real { "" } else { " at the tab's tempo" }, song.measures, song.transcriber);
-        line(p, &about, pos2(tx, r.min.y + 76.0), 14.0, 500, th.text_2, tw);
-        let synced = song.videos.iter().map(|v| v.points.len()).max().unwrap_or(0);
+        let about = format!(
+            "{}  \u{00b7}  {}{}  \u{00b7}  {} measures  \u{00b7}  tabbed by {}",
+            song.artist,
+            clock(seconds),
+            if real { "" } else { " at the tab's tempo" },
+            song.measures,
+            song.transcriber
+        );
+        line(
+            p,
+            &about,
+            pos2(tx, r.min.y + 76.0),
+            14.0,
+            500,
+            th.text_2,
+            tw,
+        );
+        let synced = song
+            .videos
+            .iter()
+            .map(|v| v.points.len())
+            .max()
+            .unwrap_or(0);
         let sync = match (song.videos.len(), synced) {
             (0, _) => "No recording is synced to this tab: use Songsterr's sound".to_string(),
-            (_, points) if points >= song.measures => "Synced to the recording  \u{00b7}  every measure".to_string(),
-            (_, points) => format!("Synced to the recording  \u{00b7}  {points} of {} measures", song.measures),
+            (_, points) if points >= song.measures => {
+                "Synced to the recording  \u{00b7}  every measure".to_string()
+            }
+            (_, points) => format!(
+                "Synced to the recording  \u{00b7}  {points} of {} measures",
+                song.measures
+            ),
         };
         let chip_w = text::width(&ctx, &sync, Style::new(12.0, 700, th.text_2)) + 44.0;
         let chip = Rect::from_min_size(pos2(tx, r.min.y + 102.0), vec2(chip_w.min(tw), 28.0));
         paint::inset(p, chip, Some(10.0), 2.0, Fill::Base);
-        paint::dot(p, pos2(chip.min.x + 16.0, chip.center().y), 4.0, if song.videos.is_empty() { th.late } else { th.hit });
-        text::draw(p, &sync, pos2(chip.min.x + 30.0, chip.center().y), Align2::LEFT_CENTER, Style::new(12.0, 700, th.text_2), Some(chip.width() - 40.0));
+        paint::dot(
+            p,
+            pos2(chip.min.x + 16.0, chip.center().y),
+            4.0,
+            if song.videos.is_empty() {
+                th.late
+            } else {
+                th.hit
+            },
+        );
+        text::draw(
+            p,
+            &sync,
+            pos2(chip.min.x + 30.0, chip.center().y),
+            Align2::LEFT_CENTER,
+            Style::new(12.0, 700, th.text_2),
+            Some(chip.width() - 40.0),
+        );
 
         // the convert row sits at the bottom; the sound and the parts share what's between
         let foot = Rect::from_min_max(pos2(r.min.x, r.max.y - 50.0), r.max);
-        let body = Rect::from_min_max(pos2(r.min.x, art.max.y + 26.0), pos2(r.max.x, foot.min.y - 22.0));
+        let body = Rect::from_min_max(
+            pos2(r.min.x, art.max.y + 26.0),
+            pos2(r.max.x, foot.min.y - 22.0),
+        );
         let parts_w = (body.width() * 0.55).round();
         let left = Rect::from_min_max(body.min, pos2(body.max.x - parts_w - 28.0, body.max.y));
         let right = Rect::from_min_max(pos2(body.max.x - parts_w, body.min.y), body.max);
 
         // 1: the sound
         caption(p, "1  The sound", left.min);
-        let seg = Rect::from_min_size(pos2(left.min.x, left.min.y + 24.0), vec2(left.width(), 46.0));
+        let seg = Rect::from_min_size(
+            pos2(left.min.x, left.min.y + 24.0),
+            vec2(left.width(), 46.0),
+        );
         let mut options = Segmented::new(&SOUNDS, Some(self.prefs.sound));
         options.size = 13.0;
         let natural = widgets::segment_widths(&ctx, &SOUNDS, 13.0, options.pad);
         // every label whole when there is room, the spare shared out; never wider than the track
         let room = seg.width() - 2.0 * options.pad - 2.0 * options.gap;
         let wanted: f32 = natural.iter().sum();
-        options.widths = Some(if wanted <= room { natural.iter().map(|w| w + (room - wanted) / 3.0).collect() } else { natural.iter().map(|w| (w * room / wanted).floor()).collect() });
+        options.widths = Some(if wanted <= room {
+            natural.iter().map(|w| w + (room - wanted) / 3.0).collect()
+        } else {
+            natural
+                .iter()
+                .map(|w| (w * room / wanted).floor())
+                .collect()
+        });
         let (_, clicked) = widgets::segmented(ui, seg, "sound", &options);
         if let Some(choice) = clicked.filter(|_| !running) {
             self.prefs.sound = choice;
             self.job = Job::Idle;
         }
         let about = match self.prefs.sound {
-            0 if self.has_ytdlp => "The real recording, from the YouTube video Songsterr synced to the tab measure by measure.",
-            0 => "The real recording, from YouTube. It needs yt-dlp: in Terminal, brew install yt-dlp.",
-            1 => "Songsterr's own playback. Each part you pick gets its own track, so in quickRS you can mute it and play it yourself.",
-            _ => "Your own audio file, with the notes placed by Songsterr's sync for the song's video.",
+            0 if self.has_ytdlp => {
+                "The real recording, from the YouTube video Songsterr synced to the tab measure by measure."
+            }
+            0 => {
+                "The real recording, from YouTube. It needs yt-dlp: in Terminal, brew install yt-dlp."
+            }
+            1 => {
+                "Songsterr's own playback. Each part you pick gets its own track, so in quickRS you can mute it and play it yourself."
+            }
+            _ => {
+                "Your own audio file, with the notes placed by Songsterr's sync for the song's video."
+            }
         };
-        let mut y = para(p, about, pos2(left.min.x, seg.max.y + 12.0), 12.0, th.caption, left.width()) + 10.0;
+        let mut y = para(
+            p,
+            about,
+            pos2(left.min.x, seg.max.y + 12.0),
+            12.0,
+            th.caption,
+            left.width(),
+        ) + 10.0;
         if self.prefs.sound == 2 {
             let well = Rect::from_min_size(pos2(left.min.x, y), vec2(left.width() - 110.0, 40.0));
             paint::inset(p, well, Some(12.0), 3.0, Fill::Base);
-            let name = self.file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned());
+            let name = self
+                .file
+                .as_ref()
+                .and_then(|f| f.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
             let (label, color) = match &name {
                 Some(n) => (n.as_str(), th.text),
                 None => ("No file picked", th.caption),
             };
-            line(p, label, pos2(well.min.x + 14.0, well.min.y + 11.0), 14.0, 500, color, well.width() - 28.0);
+            line(
+                p,
+                label,
+                pos2(well.min.x + 14.0, well.min.y + 11.0),
+                14.0,
+                500,
+                color,
+                well.width() - 28.0,
+            );
             let browse = Rect::from_min_size(pos2(well.max.x + 10.0, y + 2.0), vec2(100.0, 36.0));
-            if widgets::button(ui, browse, "browse", "Browse\u{2026}", "", ButtonStyle::default()).clicked()
-                && let Some(f) = rfd::FileDialog::new().set_title("Your audio file").add_filter("Audio", &["mp3", "m4a", "flac", "wav", "ogg", "opus"]).pick_file()
+            if widgets::button(
+                ui,
+                browse,
+                "browse",
+                "Browse\u{2026}",
+                "",
+                ButtonStyle::default(),
+            )
+            .clicked()
+                && let Some(f) = rfd::FileDialog::new()
+                    .set_title("Your audio file")
+                    .add_filter("Audio", &["mp3", "m4a", "flac", "wav", "ogg", "opus"])
+                    .pick_file()
             {
                 self.file = Some(f);
             }
             y += 52.0;
-            line(p, "Shift the notes (ms)", pos2(left.min.x, y + 2.0), 12.0, 700, th.text_2, left.width() - 110.0);
-            line(p, "Plus plays them later, minus earlier", pos2(left.min.x, y + 19.0), 11.0, 500, th.caption, left.width() - 110.0);
+            line(
+                p,
+                "Shift the notes (ms)",
+                pos2(left.min.x, y + 2.0),
+                12.0,
+                700,
+                th.text_2,
+                left.width() - 110.0,
+            );
+            line(
+                p,
+                "Plus plays them later, minus earlier",
+                pos2(left.min.x, y + 19.0),
+                11.0,
+                500,
+                th.caption,
+                left.width() - 110.0,
+            );
             let off = Rect::from_min_size(pos2(left.max.x - 100.0, y), vec2(100.0, 34.0));
             paint::inset(p, off, Some(10.0), 3.0, Fill::Base);
             let edit = egui::TextEdit::singleline(&mut self.offset_ms)
@@ -738,11 +1148,19 @@ impl App {
                 .text_color(th.text)
                 .hint_text(egui::RichText::new("0").color(th.caption))
                 .desired_width(off.width() - 24.0);
-            ui.put(Rect::from_min_size(pos2(off.min.x + 12.0, off.min.y + 8.0), vec2(off.width() - 24.0, 20.0)), edit);
+            ui.put(
+                Rect::from_min_size(
+                    pos2(off.min.x + 12.0, off.min.y + 8.0),
+                    vec2(off.width() - 24.0, 20.0),
+                ),
+                edit,
+            );
         }
 
         // 2: the parts
-        let Stage::Song(loaded) = &mut self.stage else { return };
+        let Stage::Song(loaded) = &mut self.stage else {
+            return;
+        };
         let song = &loaded.song;
         let count = loaded.picked.iter().filter(|on| **on).count();
 
@@ -756,26 +1174,70 @@ impl App {
                 tracks.push(("Rest of the band".into(), "one track"));
                 tracks.push(("Full mix".into(), "for players without a mixer"));
             }
-            0 => tracks.push(("The recording".into(), if song.videos.is_empty() { "no video to take it from" } else { "one track, from YouTube" })),
+            0 => tracks.push((
+                "The recording".into(),
+                if song.videos.is_empty() {
+                    "no video to take it from"
+                } else {
+                    "one track, from YouTube"
+                },
+            )),
             _ => tracks.push(("Your file".into(), "one track")),
         }
         let room = left.max.y - (y + if self.prefs.sound == 2 { 46.0 } else { 0.0 }) - 8.0;
         if self.prefs.sound != 2 && room >= 70.0 {
             let rows = (((room - 44.0) / 26.0) as usize).min(tracks.len());
-            let well = Rect::from_min_size(pos2(left.min.x, y + 4.0), vec2(left.width(), 40.0 + rows as f32 * 26.0));
+            let well = Rect::from_min_size(
+                pos2(left.min.x, y + 4.0),
+                vec2(left.width(), 40.0 + rows as f32 * 26.0),
+            );
             paint::inset(p, well, Some(16.0), 3.0, Fill::Base);
-            caption(p, "What quickRS's mixer gets", pos2(well.min.x + 18.0, well.min.y + 14.0));
+            caption(
+                p,
+                "What quickRS's mixer gets",
+                pos2(well.min.x + 18.0, well.min.y + 14.0),
+            );
             for (i, (name, about)) in tracks.iter().take(rows).enumerate() {
                 let ry = well.min.y + 38.0 + i as f32 * 26.0;
-                let (name, about) = if i + 1 == rows && tracks.len() > rows { (format!("and {} more", tracks.len() - rows + 1), "") } else { (name.clone(), *about) };
+                let (name, about) = if i + 1 == rows && tracks.len() > rows {
+                    (format!("and {} more", tracks.len() - rows + 1), "")
+                } else {
+                    (name.clone(), *about)
+                };
                 paint::dot(p, pos2(well.min.x + 24.0, ry + 9.0), 3.0, th.accent);
-                let drawn = line_mid(p, &name, pos2(well.min.x + 38.0, ry), 13.0, 700, th.text, well.width() * 0.55);
-                line(p, about, pos2(drawn.max.x + 12.0, ry + 1.0), 12.0, 500, th.caption, well.max.x - drawn.max.x - 28.0);
+                let drawn = line_mid(
+                    p,
+                    &name,
+                    pos2(well.min.x + 38.0, ry),
+                    13.0,
+                    700,
+                    th.text,
+                    well.width() * 0.55,
+                );
+                line(
+                    p,
+                    about,
+                    pos2(drawn.max.x + 12.0, ry + 1.0),
+                    12.0,
+                    500,
+                    th.caption,
+                    well.max.x - drawn.max.x - 28.0,
+                );
             }
         }
         caption(p, "2  Your parts", right.min);
-        let total = format!("bars: where it plays, taller is busier  \u{00b7}  {count} of {} picked", song.parts.len());
-        text::draw(p, &total, pos2(right.max.x, right.min.y), Align2::RIGHT_TOP, Style::new(12.0, 500, th.caption), None);
+        let total = format!(
+            "bars: where it plays, taller is busier  \u{00b7}  {count} of {} picked",
+            song.parts.len()
+        );
+        text::draw(
+            p,
+            &total,
+            pos2(right.max.x, right.min.y),
+            Align2::RIGHT_TOP,
+            Style::new(12.0, 500, th.caption),
+            None,
+        );
         let panel = Rect::from_min_max(pos2(right.min.x, right.min.y + 24.0), right.max);
         paint::display(p, panel, Some(18.0), 4.0);
         let view = panel.shrink2(vec2(0.0, 8.0));
@@ -786,16 +1248,29 @@ impl App {
         }
         self.parts_scroll = self.parts_scroll.clamp(0.0, over);
         if over > 0.0 {
-            let rail = Rect::from_min_max(pos2(panel.max.x - 7.0, view.min.y + 4.0), pos2(panel.max.x - 4.0, view.max.y - 4.0));
+            let rail = Rect::from_min_max(
+                pos2(panel.max.x - 7.0, view.min.y + 4.0),
+                pos2(panel.max.x - 4.0, view.max.y - 4.0),
+            );
             let len = rail.height() * view.height() / (view.height() + over);
             let top = rail.min.y + (rail.height() - len) * self.parts_scroll / over;
-            paint::pill(p, Rect::from_min_size(pos2(rail.min.x, top), vec2(rail.width(), len)), th.divider);
+            paint::pill(
+                p,
+                Rect::from_min_size(pos2(rail.min.x, top), vec2(rail.width(), len)),
+                th.divider,
+            );
         }
         let full = p;
         let p = &full.with_clip_rect(view);
         let switch = widgets::switch_size("sm");
         for (i, part) in song.parts.iter().enumerate() {
-            let row = Rect::from_min_size(pos2(panel.min.x + 8.0, view.min.y + i as f32 * row_h - self.parts_scroll), vec2(panel.width() - 16.0, row_h));
+            let row = Rect::from_min_size(
+                pos2(
+                    panel.min.x + 8.0,
+                    view.min.y + i as f32 * row_h - self.parts_scroll,
+                ),
+                vec2(panel.width() - 16.0, row_h),
+            );
             if !row.intersects(view) {
                 continue;
             }
@@ -805,18 +1280,56 @@ impl App {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if i > 0 {
-                p.rect_filled(Rect::from_min_size(pos2(row.min.x + 8.0, row.min.y), vec2(row.width() - 16.0, 1.0)), 0.0, th.divider);
+                p.rect_filled(
+                    Rect::from_min_size(
+                        pos2(row.min.x + 8.0, row.min.y),
+                        vec2(row.width() - 16.0, 1.0),
+                    ),
+                    0.0,
+                    th.divider,
+                );
             }
-            let sw = Rect::from_min_size(pos2(row.min.x + 10.0, row.center().y - switch.y / 2.0), switch);
+            let sw = Rect::from_min_size(
+                pos2(row.min.x + 10.0, row.center().y - switch.y / 2.0),
+                switch,
+            );
             widgets::draw_switch(p, sw, egui::Id::new(("part-switch", i)), on);
             let strip_w = (row.width() * 0.28).round();
             let name_x = sw.max.x + 14.0;
             let name_w = row.max.x - strip_w - 24.0 - name_x;
-            let facts = format!("{}  \u{00b7}  {}  \u{00b7}  {} notes", if part.kind == Kind::Bass { "Bass" } else { "Guitar" }, part.tuning_name, thousands(part.notes));
+            let facts = format!(
+                "{}  \u{00b7}  {}  \u{00b7}  {} notes",
+                if part.kind == Kind::Bass {
+                    "Bass"
+                } else {
+                    "Guitar"
+                },
+                part.tuning_name,
+                thousands(part.notes)
+            );
             let ink = if on { th.text } else { th.text_2 };
-            line_mid(p, &part_label(&part.name), pos2(name_x, row.center().y - 17.0), 14.0, 700, ink, name_w);
-            line(p, &facts, pos2(name_x, row.center().y + 2.0), 11.0, 500, th.caption, name_w);
-            let strip = Rect::from_min_size(pos2(row.max.x - strip_w - 10.0, row.center().y - 9.0), vec2(strip_w, 18.0));
+            line_mid(
+                p,
+                &part_label(&part.name),
+                pos2(name_x, row.center().y - 17.0),
+                14.0,
+                700,
+                ink,
+                name_w,
+            );
+            line(
+                p,
+                &facts,
+                pos2(name_x, row.center().y + 2.0),
+                11.0,
+                500,
+                th.caption,
+                name_w,
+            );
+            let strip = Rect::from_min_size(
+                pos2(row.max.x - strip_w - 10.0, row.center().y - 9.0),
+                vec2(strip_w, 18.0),
+            );
             density_strip(p, strip, &part.density, on);
             if resp.clicked() && !running {
                 loaded.picked[i] = !on;
@@ -828,26 +1341,60 @@ impl App {
         // 3: convert, and how it's going
         let ready = match (count, self.prefs.sound, &self.file) {
             (0, ..) => Err("Switch on at least one part"),
-            (_, 0, _) if !self.has_ytdlp => Err("Recordings need yt-dlp: install it, or pick Songsterr sound"),
-            (_, 1, _) if !song.has_songsterr_sound() => Err("Songsterr has no sound for this tab: pick another sound"),
+            (_, 0, _) if !self.has_ytdlp => {
+                Err("Recordings need yt-dlp: install it, or pick Songsterr sound")
+            }
+            (_, 1, _) if !song.has_songsterr_sound() => {
+                Err("Songsterr has no sound for this tab: pick another sound")
+            }
             (_, 2, None) => Err("Browse for your audio file first"),
             _ => Ok(()),
         };
         let go = Rect::from_min_size(foot.min, vec2(200.0, 46.0));
         let done = matches!(self.job, Job::Done(_));
         // once the song is made, quickRS is the next step: the glass key moves there
-        let st = ButtonStyle { enabled: ready.is_ok() && !running, ..if done { ButtonStyle::default().size(15.0) } else { ButtonStyle::primary().size(15.0) } };
-        let label = if running { "Converting\u{2026}" } else if done { "Convert again" } else { "Convert" };
-        let pressed = widgets::button(ui, go, "go", label, "Ctrl Enter", st).clicked() || ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+        let st = ButtonStyle {
+            enabled: ready.is_ok() && !running,
+            ..if done {
+                ButtonStyle::default().size(15.0)
+            } else {
+                ButtonStyle::primary().size(15.0)
+            }
+        };
+        let label = if running {
+            "Converting\u{2026}"
+        } else if done {
+            "Convert again"
+        } else {
+            "Convert"
+        };
+        let pressed = widgets::button(ui, go, "go", label, "Ctrl Enter", st).clicked()
+            || ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
         let (status, fraction, bad): (String, f32, bool) = match &self.job {
-            Job::Idle => (ready.map(|()| "Ready".to_string()).unwrap_or_else(str::to_string), 0.0, false),
-            Job::Running(Step::Audio, f) => (format!("Getting the sound  \u{00b7}  {:.0}%", f.max(0.0) * 100.0), 0.05 + 0.6 * f.max(0.0), false),
+            Job::Idle => (
+                ready
+                    .map(|()| "Ready".to_string())
+                    .unwrap_or_else(str::to_string),
+                0.0,
+                false,
+            ),
+            Job::Running(Step::Audio, f) => (
+                format!("Getting the sound  \u{00b7}  {:.0}%", f.max(0.0) * 100.0),
+                0.05 + 0.6 * f.max(0.0),
+                false,
+            ),
             Job::Running(Step::Sync, _) => ("Placing the notes on the sound".into(), 0.68, false),
-            Job::Running(Step::Pack, f) => ("Writing the song".into(), 0.7 + 0.3 * f.max(0.0), false),
+            Job::Running(Step::Pack, f) => {
+                ("Writing the song".into(), 0.7 + 0.3 * f.max(0.0), false)
+            }
             Job::Done(_) => ("In your songs folder".into(), 1.0, false),
             Job::Failed(why) => (why.clone(), 0.0, true),
         };
-        let done_path = if let Job::Done(done) = &self.job { Some(done.path.clone()) } else { None };
+        let done_path = if let Job::Done(done) = &self.job {
+            Some(done.path.clone())
+        } else {
+            None
+        };
         let keys_w = if done_path.is_some() { 300.0 } else { 0.0 };
         let sx = go.max.x + 22.0;
         let sw = foot.max.x - sx - keys_w;
@@ -855,35 +1402,107 @@ impl App {
             para(p, &status, pos2(sx, foot.min.y), 13.0, th.miss, sw);
         } else if let Job::Done(done) = &self.job {
             let notes: usize = done.parts.iter().map(|(_, n)| n).sum();
-            let mut facts = format!("{} part{}  \u{00b7}  {} notes", done.parts.len(), if done.parts.len() == 1 { "" } else { "s" }, thousands(notes));
+            let mut facts = format!(
+                "{} part{}  \u{00b7}  {} notes",
+                done.parts.len(),
+                if done.parts.len() == 1 { "" } else { "s" },
+                thousands(notes)
+            );
             if done.in_step.is_some_and(|(_, places)| places > 0) && !done.out_of_step {
                 facts.push_str("  \u{00b7}  in sync");
             }
             paint::dot(p, pos2(sx + 5.0, foot.min.y + 14.0), 5.0, th.hit);
-            line(p, &status, pos2(sx + 20.0, foot.min.y + 4.0), 14.0, 700, th.text, sw - 20.0);
-            line(p, &facts, pos2(sx + 20.0, foot.min.y + 27.0), 12.0, 500, th.caption, sw - 20.0);
+            line(
+                p,
+                &status,
+                pos2(sx + 20.0, foot.min.y + 4.0),
+                14.0,
+                700,
+                th.text,
+                sw - 20.0,
+            );
+            line(
+                p,
+                &facts,
+                pos2(sx + 20.0, foot.min.y + 27.0),
+                12.0,
+                500,
+                th.caption,
+                sw - 20.0,
+            );
         } else {
-            line(p, &status, pos2(sx, foot.min.y + 4.0), 14.0, 700, th.text, sw);
+            line(
+                p,
+                &status,
+                pos2(sx, foot.min.y + 4.0),
+                14.0,
+                700,
+                th.text,
+                sw,
+            );
             let bar = Rect::from_min_size(pos2(sx, foot.min.y + 30.0), vec2(sw, 10.0));
             paint::inset(p, bar, Some(5.0), 2.0, Fill::Base);
             if fraction > 0.0 {
-                paint::pill(p, Rect::from_min_size(bar.min, vec2((bar.width() * fraction).max(10.0), bar.height())), th.accent);
+                paint::pill(
+                    p,
+                    Rect::from_min_size(
+                        bar.min,
+                        vec2((bar.width() * fraction).max(10.0), bar.height()),
+                    ),
+                    th.accent,
+                );
             }
         }
         if let Some(path) = done_path {
-            let show = Rect::from_min_size(pos2(foot.max.x - 284.0, foot.min.y + 5.0), vec2(136.0, 36.0));
-            if widgets::button(ui, show, "reveal", "Show the file", "", ButtonStyle::default()).clicked() {
+            let show = Rect::from_min_size(
+                pos2(foot.max.x - 284.0, foot.min.y + 5.0),
+                vec2(136.0, 36.0),
+            );
+            if widgets::button(
+                ui,
+                show,
+                "reveal",
+                "Show the file",
+                "",
+                ButtonStyle::default(),
+            )
+            .clicked()
+            {
                 open_path(&path, true);
             }
-            let open = Rect::from_min_size(pos2(foot.max.x - 136.0, foot.min.y + 5.0), vec2(136.0, 36.0));
-            if widgets::button(ui, open, "quickrs", "Play in quickRS", "", ButtonStyle::main()).clicked() {
+            let open = Rect::from_min_size(
+                pos2(foot.max.x - 136.0, foot.min.y + 5.0),
+                vec2(136.0, 36.0),
+            );
+            if widgets::button(
+                ui,
+                open,
+                "quickrs",
+                "Play in quickRS",
+                "",
+                ButtonStyle::main(),
+            )
+            .clicked()
+            {
                 open_quickrs();
             }
         }
         if let Job::Done(done) = &self.job
             && let Some(note) = done.notes.first()
         {
-            line(p, note, pos2(r.min.x, foot.max.y + 4.0), 11.0, 500, if done.out_of_step { th.miss } else { th.caption }, r.width());
+            line(
+                p,
+                note,
+                pos2(r.min.x, foot.max.y + 4.0),
+                11.0,
+                500,
+                if done.out_of_step {
+                    th.miss
+                } else {
+                    th.caption
+                },
+                r.width(),
+            );
         }
         if pressed && ready.is_ok() && !running {
             self.start(&ctx);
@@ -899,23 +1518,73 @@ impl App {
         let mark = Rect::from_min_size(pos2(x, side.min.y + 20.0), vec2(44.0, 44.0));
         if self.logo.is_none() {
             // the icon's plate without the margin macOS wants around it
-            let plate = image::load_from_memory(include_bytes!("../../assets/icon.png")).ok().map(|i| i.crop_imm(100, 100, 824, 824).resize(176, 176, image::imageops::FilterType::Lanczos3).to_rgba8());
-            self.logo = plate.map(|i| ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw()), egui::TextureOptions::LINEAR));
+            let plate = image::load_from_memory(include_bytes!("../../assets/icon.png"))
+                .ok()
+                .map(|i| {
+                    i.crop_imm(100, 100, 824, 824)
+                        .resize(176, 176, image::imageops::FilterType::Lanczos3)
+                        .to_rgba8()
+                });
+            self.logo = plate.map(|i| {
+                ctx.load_texture(
+                    "logo",
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [i.width() as usize, i.height() as usize],
+                        i.as_raw(),
+                    ),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
         }
         if let Some(logo) = &self.logo {
-            p.image(logo.id(), mark, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            p.image(
+                logo.id(),
+                mark,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
-        line(p, "Tabpak", pos2(mark.max.x + 14.0, mark.min.y + 3.0), 17.0, 800, th.text, w - 58.0);
-        line(p, "Songsterr to quickRS", pos2(mark.max.x + 14.0, mark.min.y + 25.0), 11.0, 500, th.caption, w - 58.0);
+        line(
+            p,
+            "Tabpak",
+            pos2(mark.max.x + 14.0, mark.min.y + 3.0),
+            17.0,
+            800,
+            th.text,
+            w - 58.0,
+        );
+        line(
+            p,
+            "Songsterr to quickRS",
+            pos2(mark.max.x + 14.0, mark.min.y + 25.0),
+            11.0,
+            500,
+            th.caption,
+            w - 58.0,
+        );
 
         // the foot: the folder and quickRS
         let open = Rect::from_min_size(pos2(x, side.max.y - 22.0 - 40.0), vec2(w, 40.0));
         let open_key = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
-        if widgets::button(ui, open, "side-quickrs", "Open quickRS", "Ctrl O", ButtonStyle::default().icon(Icon::Play)).clicked() || open_key {
+        if widgets::button(
+            ui,
+            open,
+            "side-quickrs",
+            "Open quickRS",
+            "Ctrl O",
+            ButtonStyle::default().icon(Icon::Play),
+        )
+        .clicked()
+            || open_key
+        {
             open_quickrs();
         }
         let half = (w - 8.0) / 2.0;
-        let small = ButtonStyle { size: 12.0, r: Some(10.0), ..Default::default() };
+        let small = ButtonStyle {
+            size: 12.0,
+            r: Some(10.0),
+            ..Default::default()
+        };
         let folder = Rect::from_min_size(pos2(x, open.min.y - 12.0 - 30.0), vec2(half, 30.0));
         if widgets::button(ui, folder, "side-folder", "Open folder", "", small).clicked() {
             let _ = std::fs::create_dir_all(&self.prefs.songs_dir);
@@ -923,7 +1592,10 @@ impl App {
         }
         let change = folder.translate(vec2(half + 8.0, 0.0));
         if widgets::button(ui, change, "side-change", "Change\u{2026}", "", small).clicked()
-            && let Some(dir) = rfd::FileDialog::new().set_title("Where your songs go").set_directory(&self.prefs.songs_dir).pick_folder()
+            && let Some(dir) = rfd::FileDialog::new()
+                .set_title("Where your songs go")
+                .set_directory(&self.prefs.songs_dir)
+                .pick_folder()
         {
             self.prefs.songs_dir = dir;
             self.prefs.save();
@@ -933,29 +1605,69 @@ impl App {
         let mut fy = folder.min.y - 10.0;
         if self.quickrs_knows == Some(false) {
             let add = Rect::from_min_size(pos2(x, fy - 30.0), vec2(w, 30.0));
-            if widgets::button(ui, add, "side-add", "Add this folder to quickRS", "", small).clicked() && convert::quickrs_add(&self.prefs.songs_dir).is_ok() {
+            if widgets::button(ui, add, "side-add", "Add this folder to quickRS", "", small)
+                .clicked()
+                && convert::quickrs_add(&self.prefs.songs_dir).is_ok()
+            {
                 self.quickrs_knows = Some(true);
             }
-            line(p, "quickRS doesn't look in this folder yet", pos2(x, add.min.y - 20.0), 11.0, 500, th.late, w);
+            line(
+                p,
+                "quickRS doesn't look in this folder yet",
+                pos2(x, add.min.y - 20.0),
+                11.0,
+                500,
+                th.late,
+                w,
+            );
             fy = add.min.y - 28.0;
         }
-        line(p, &home_short(&self.prefs.songs_dir), pos2(x, fy - 16.0), 12.0, 700, th.text_2, w);
+        line(
+            p,
+            &home_short(&self.prefs.songs_dir),
+            pos2(x, fy - 16.0),
+            12.0,
+            700,
+            th.text_2,
+            w,
+        );
         side_caption(p, "Songs folder", pos2(x, fy - 34.0));
         let list_bottom = fy - 36.0 - 18.0;
 
         // the songs made so far
         let top = mark.max.y + 30.0;
         side_caption(p, "Your songs", pos2(x, top + 2.0));
-        text::draw(p, &self.saved.len().to_string(), pos2(x + w, top), Align2::RIGHT_TOP, Style::new(12.0, 700, th.caption), None);
+        text::draw(
+            p,
+            &self.saved.len().to_string(),
+            pos2(x + w, top),
+            Align2::RIGHT_TOP,
+            Style::new(12.0, 700, th.caption),
+            None,
+        );
         let row_h = 52.0;
         let rows = ((list_bottom - top - 26.0) / row_h).floor().max(0.0) as usize;
         if self.saved.is_empty() {
-            para(p, "Songs you convert show here, newest first.", pos2(x, top + 28.0), 12.0, th.caption, w);
+            para(
+                p,
+                "Songs you convert show here, newest first.",
+                pos2(x, top + 28.0),
+                12.0,
+                th.caption,
+                w,
+            );
         }
         let mut again = None;
-        let on_stage = if let Stage::Song(loaded) = &self.stage { loaded.song.id } else { None };
+        let on_stage = if let Stage::Song(loaded) = &self.stage {
+            loaded.song.id
+        } else {
+            None
+        };
         for (i, s) in self.saved.iter().take(rows).enumerate() {
-            let row = Rect::from_min_size(pos2(side.min.x + 10.0, top + 24.0 + i as f32 * row_h), vec2(side.width() - 20.0, row_h));
+            let row = Rect::from_min_size(
+                pos2(side.min.x + 10.0, top + 24.0 + i as f32 * row_h),
+                vec2(side.width() - 20.0, row_h),
+            );
             let resp = widgets::interact(ui, row, ("saved", i), Sense::click());
             let current = s.song_id.is_some() && s.song_id == on_stage;
             if current {
@@ -971,7 +1683,10 @@ impl App {
             }
             let art = Rect::from_min_size(pos2(x, row.center().y - 20.0), vec2(40.0, 40.0));
             if !self.covers.contains_key(&s.path)
-                && let Some(tex) = s.cover.as_ref().and_then(|jpeg| texture(&ctx, &s.path.to_string_lossy(), jpeg))
+                && let Some(tex) = s
+                    .cover
+                    .as_ref()
+                    .and_then(|jpeg| texture(&ctx, &s.path.to_string_lossy(), jpeg))
             {
                 self.covers.insert(s.path.clone(), tex);
             }
@@ -981,21 +1696,49 @@ impl App {
                 icons::icon(p, Icon::Music, art.center(), 14.0, th.text_3);
             }
             let tw = row.max.x - art.max.x - 22.0;
-            line(p, &s.title, pos2(art.max.x + 12.0, row.center().y - 17.0), 13.0, 700, if current { th.accent } else { th.text }, tw);
+            line(
+                p,
+                &s.title,
+                pos2(art.max.x + 12.0, row.center().y - 17.0),
+                13.0,
+                700,
+                if current { th.accent } else { th.text },
+                tw,
+            );
             let mut under = s.artist.clone();
             if s.songsterr_sound {
                 under.push_str("  \u{00b7}  Songsterr sound");
             } else if !s.parts.is_empty() {
-                under.push_str(&format!("  \u{00b7}  {} part{}", s.parts.len(), if s.parts.len() == 1 { "" } else { "s" }));
+                under.push_str(&format!(
+                    "  \u{00b7}  {} part{}",
+                    s.parts.len(),
+                    if s.parts.len() == 1 { "" } else { "s" }
+                ));
             }
-            line(p, &under, pos2(art.max.x + 12.0, row.center().y + 2.0), 11.0, 500, th.caption, tw);
+            line(
+                p,
+                &under,
+                pos2(art.max.x + 12.0, row.center().y + 2.0),
+                11.0,
+                500,
+                th.caption,
+                tw,
+            );
             if resp.clicked() {
                 again = s.song_id;
             }
         }
         if self.saved.len() > rows && rows > 0 {
             let more = format!("and {} more in the folder", self.saved.len() - rows);
-            line(p, &more, pos2(x, top + 26.0 + rows as f32 * row_h), 11.0, 500, th.caption, w);
+            line(
+                p,
+                &more,
+                pos2(x, top + 26.0 + rows as f32 * row_h),
+                11.0,
+                500,
+                th.caption,
+                w,
+            );
         }
         if let Some(id) = again {
             self.query = id.to_string();
@@ -1011,7 +1754,12 @@ impl eframe::App for App {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let c = t().base;
-        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+        [
+            c.r() as f32 / 255.0,
+            c.g() as f32 / 255.0,
+            c.b() as f32 / 255.0,
+            1.0,
+        ]
     }
 }
 
@@ -1022,7 +1770,17 @@ mod tests {
     #[test]
     fn desktop_offset_rejects_invalid_file_text() {
         let source = Source::File(PathBuf::from("audio.wav"));
-        let invalid = ["abc", "NaN", "inf", "1,000", "-1,500", "1,000,000", "1.000,5", "1,5.0", "1.0.0"];
+        let invalid = [
+            "abc",
+            "NaN",
+            "inf",
+            "1,000",
+            "-1,500",
+            "1,000,000",
+            "1.000,5",
+            "1,5.0",
+            "1.0.0",
+        ];
         assert_eq!(
             invalid.map(|text| (text, offset_seconds(&source, text))),
             invalid.map(|text| (text, Err("--offset takes finite seconds, like -0.03"))),
@@ -1033,25 +1791,32 @@ mod tests {
 
     #[test]
     fn desktop_offset_ignores_hidden_text() {
-        let offsets = [Source::Recording, Source::Songsterr].map(|source| {
-            ["NaN", "250"].map(|text| offset_seconds(&source, text))
-        });
+        let offsets = [Source::Recording, Source::Songsterr]
+            .map(|source| ["NaN", "250"].map(|text| offset_seconds(&source, text)));
         assert_eq!(offsets, [[Ok(0.0); 2]; 2]);
     }
 
     #[test]
     fn a_conversion_left_behind_does_not_answer_for_the_next_one() {
-        let songs_dir = std::env::temp_dir().join(format!("tabpak-test-{}-no-songs", std::process::id()));
-        let mut app = App::new(Prefs { songs_dir, sound: 0 });
+        let songs_dir =
+            std::env::temp_dir().join(format!("tabpak-test-{}-no-songs", std::process::id()));
+        let mut app = App::new(Prefs {
+            songs_dir,
+            sound: 0,
+        });
         let ctx = egui::Context::default();
         let first = app.begin_job();
         app.drop_job(); // another song loads while the first still converts
         let second = app.begin_job();
         app.tx.send(Msg::Step(first, Step::Pack, 0.5)).unwrap();
-        app.tx.send(Msg::Done(first, Box::new(Err("first".into())))).unwrap();
+        app.tx
+            .send(Msg::Done(first, Box::new(Err("first".into()))))
+            .unwrap();
         app.take_messages(&ctx);
         assert!(matches!(app.job, Job::Running(Step::Audio, _)));
-        app.tx.send(Msg::Done(second, Box::new(Err("second".into())))).unwrap();
+        app.tx
+            .send(Msg::Done(second, Box::new(Err("second".into()))))
+            .unwrap();
         app.take_messages(&ctx);
         assert!(matches!(&app.job, Job::Failed(e) if e == "second"));
     }
