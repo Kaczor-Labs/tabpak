@@ -107,7 +107,13 @@ fn offset_seconds(source: &Source, offset_ms: &str) -> Result<f64, &'static str>
     if !matches!(source, Source::File(_)) || offset_ms.is_empty() {
         return Ok(0.0);
     }
-    tabpak::cli::parse_offset(&offset_ms.replace(',', ".")).map(|ms| ms / 1000.0)
+    let ambiguous_comma = offset_ms
+        .split_once(',')
+        .is_some_and(|(_, fraction)| fraction.bytes().take_while(u8::is_ascii_digit).count() == 3);
+    if ambiguous_comma {
+        return Err(tabpak::cli::OFFSET_ERROR);
+    }
+    tabpak::cli::parse_offset(&offset_ms.replacen(',', ".", 1)).map(|ms| ms / 1000.0)
 }
 
 pub struct App {
@@ -1016,9 +1022,11 @@ mod tests {
     #[test]
     fn desktop_offset_rejects_invalid_file_text() {
         let source = Source::File(PathBuf::from("audio.wav"));
-        for text in ["abc", "NaN", "inf"] {
-            assert_eq!(offset_seconds(&source, text), Err("--offset takes finite seconds, like -0.03"));
-        }
+        let invalid = ["abc", "NaN", "inf", "1,000", "-1,500", "1,000,000", "1.000,5", "1,5.0", "1.0.0"];
+        assert_eq!(
+            invalid.map(|text| (text, offset_seconds(&source, text))),
+            invalid.map(|text| (text, Err("--offset takes finite seconds, like -0.03"))),
+        );
         assert_eq!(offset_seconds(&source, " "), Ok(0.0));
         assert_eq!(offset_seconds(&source, " -30,5 "), Ok(-0.0305));
     }

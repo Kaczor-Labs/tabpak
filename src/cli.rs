@@ -18,9 +18,11 @@ tabpak convert <score.json> --audio <file>   convert without the network
     --out <folder>           where the file goes (default: ~/quickRS-songs)
     --offset <seconds>       move every note by a finite number of seconds (negative: earlier)";
 
+pub const OFFSET_ERROR: &str = "--offset takes finite seconds, like -0.03";
+
 pub fn parse_offset(text: &str) -> Result<f64, &'static str> {
     text.parse::<f64>().ok().filter(|offset| offset.is_finite())
-        .ok_or("--offset takes finite seconds, like -0.03")
+        .ok_or(OFFSET_ERROR)
 }
 
 fn song_of(text: &str, get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync)) -> Result<convert::Song, String> {
