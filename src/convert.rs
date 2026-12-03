@@ -205,7 +205,7 @@ fn song_from_document(score: Score, meta: Option<&Value>, videos: Vec<Value>) ->
     {
         return Err(format!("The score has {} sync times for {} played measures. Give each played measure one time.", points.len(), order.len()));
     }
-    let slots = chart::walk(&first.data, &order);
+    let slots = chart::walk(&first.data, &order)?;
     let nominal: Vec<f64> = slots.iter().map(|s| s.seconds).collect();
     let (starts, _) = chart::slot_times(&nominal, &[]);
 
@@ -216,7 +216,7 @@ fn song_from_document(score: Score, meta: Option<&Value>, videos: Vec<Value>) ->
         if own_order.len() != order.len() {
             continue; // a part whose measures don't line up with the song's can't be placed in time
         }
-        let (_, notes) = chart::build_chart(&track, &starts, &name);
+        let (_, notes) = chart::build_chart(&track, &starts, &name)?;
         if notes == 0 {
             continue;
         }
@@ -503,7 +503,7 @@ fn convert_with_processing(
     let (mut entries, mut done_parts, mut part_stems) = (Vec::new(), Vec::new(), Vec::new());
     for part in &picked {
         let id = if part.kind == Kind::Bass { bass_ids.next() } else { guitar_ids.next() }.unwrap_or_default();
-        let (chart, count) = chart::build_chart(&part.track, &starts, &part.name);
+        let (chart, count) = chart::build_chart(&part.track, &starts, &part.name)?;
         let path = format!("arrangements/{id}.json");
         entries.push(json!({"id": id, "name": part.name, "type": part.kind.label(), "file": path, "tuning": chart["tuning"], "capo": chart["capo"]}));
         files.push(Entry::bytes(path, Deflated, json_bytes(&chart)));

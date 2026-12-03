@@ -12,40 +12,48 @@ const BASS_OPEN: [i64; 6] = [28, 33, 38, 43, 47, 52];
 const MAX_FRET: i64 = 24;
 const MAX_SIGNATURE_COMPONENT: i64 = 64;
 const MAX_DURATION_COMPONENT: i64 = 4096;
+const DURATION_OVERFLOW: &str = "The beat durations exceed the supported range. Check the beat durations and try again.";
 /// Notes this long (of a whole note) or longer get a sustain tail.
 const SUSTAIN_FROM: Frac = Frac { n: 3, d: 16 };
 
 /// A length in whole notes, kept exact so positions inside a measure don't drift.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Frac {
+struct Frac {
     n: i64,
     d: i64,
 }
 
 impl Frac {
-    pub const ZERO: Frac = Frac { n: 0, d: 1 };
-    pub const ONE: Frac = Frac { n: 1, d: 1 };
+    const ZERO: Frac = Frac { n: 0, d: 1 };
 
-    pub fn new(n: i64, d: i64) -> Frac {
+    fn new(n: i128, d: i128) -> Option<Frac> {
         let d = if d == 0 { 1 } else { d };
         let g = gcd(n.abs(), d.abs()).max(1) * d.signum();
-        Frac { n: n / g, d: d / g }
+        Some(Frac { n: (n / g).try_into().ok()?, d: (d / g).try_into().ok()? })
     }
 
-    fn of(pair: &Value) -> Frac {
-        Frac::new(pair[0].as_i64().unwrap_or(0), pair[1].as_i64().unwrap_or(1))
+    fn of(pair: &Value) -> Option<Frac> {
+        Frac::new(i128::from(pair[0].as_i64().unwrap_or(0)), i128::from(pair[1].as_i64().unwrap_or(1)))
     }
 
-    fn plus(self, o: Frac) -> Frac {
-        Frac::new(self.n * o.d + o.n * self.d, self.d * o.d)
+    fn plus(self, o: Frac) -> Option<Frac> {
+        self.add_scaled(o, 1)
     }
 
-    fn minus(self, o: Frac) -> Frac {
-        Frac::new(self.n * o.d - o.n * self.d, self.d * o.d)
+    fn minus(self, o: Frac) -> Option<Frac> {
+        self.add_scaled(o, -1)
     }
 
-    fn times(self, o: Frac) -> Frac {
-        Frac::new(self.n * o.n, self.d * o.d)
+    fn add_scaled(self, o: Frac, sign: i128) -> Option<Frac> {
+        let (left, right) = (i128::from(self.d), i128::from(o.d));
+        let common = gcd(left, right);
+        // Two products of an i64 numerator and a positive i64 denominator fit in i128.
+        let n = i128::from(self.n) * (right / common) + sign * i128::from(o.n) * (left / common);
+        Frac::new(n, (left / common) * right)
+    }
+
+    fn times(self, o: Frac) -> Option<Frac> {
+        Frac::new(i128::from(self.n) * i128::from(o.n), i128::from(self.d) * i128::from(o.d))
     }
 
     fn float(self) -> f64 {
@@ -53,12 +61,11 @@ impl Frac {
     }
 
     fn less(self, o: Frac) -> bool {
-        self.n * o.d < o.n * self.d
+        i128::from(self.n) * i128::from(o.d) < i128::from(o.n) * i128::from(self.d)
     }
-
 }
 
-fn gcd(a: i64, b: i64) -> i64 {
+fn gcd(a: i128, b: i128) -> i128 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
@@ -533,12 +540,12 @@ fn feels(track: &Value) -> Vec<Option<Feel>> {
                 let unit = if name.ends_with("8th") { 8 } else { 16 };
                 let kind = name.split(|c: char| c.is_ascii_digit()).next().unwrap_or("");
                 let shares = match kind {
-                    "" => Some(((4, 3), (2, 3))),
-                    "dotted" => Some(((3, 2), (1, 2))),
-                    "scottish" => Some(((1, 2), (3, 2))),
+                    "" => Some((Frac { n: 4, d: 3 }, Frac { n: 2, d: 3 })),
+                    "dotted" => Some((Frac { n: 3, d: 2 }, Frac { n: 1, d: 2 })),
+                    "scottish" => Some((Frac { n: 1, d: 2 }, Frac { n: 3, d: 2 })),
                     _ => None,
                 };
-                current = shares.filter(|_| name != "off").map(|(a, b)| Feel { unit, first: Frac::new(a.0, a.1), second: Frac::new(b.0, b.1), plain: kind.is_empty() });
+                current = shares.filter(|_| name != "off").map(|(first, second)| Feel { unit, first, second, plain: kind.is_empty() });
             }
             current
         })
@@ -547,56 +554,66 @@ fn feels(track: &Value) -> Vec<Option<Feel>> {
 
 /// The sounding length of every beat of a measure under a swing, voice by voice. A pair is left even when a
 /// note that starts in it does not fit the swing's grid, or when the pair runs past the end of the voice.
-fn swung(measure: &Value, feel: Feel) -> Vec<Vec<Frac>> {
-    let pair_of = |at: Frac| (at.n * feel.unit).div_euclid(at.d * 2);
+fn swung(measure: &Value, feel: Feel) -> Option<Vec<Vec<Frac>>> {
+    let pair_of = |at: Frac| (i128::from(at.n) * i128::from(feel.unit)).div_euclid(i128::from(at.d) * 2);
     let plays = |v: &Value| !truthy(&v["rest"]) && !beats(v).is_empty();
-    let lengths = |v: &Value| beats(v).iter().map(|b| Frac::of(&b["duration"])).collect::<Vec<_>>();
+    let lengths = |v: &Value| beats(v).iter().map(|b| Frac::of(&b["duration"])).collect::<Option<Vec<_>>>();
     let starts = |v: &Value| {
         let mut at = Frac::ZERO;
-        let places: Vec<Frac> = beats(v)
+        let places = beats(v)
             .iter()
             .map(|b| {
                 let here = at;
                 if !truthy(&b["graceNote"]) {
-                    at = at.plus(Frac::of(&b["duration"]));
+                    at = at.plus(Frac::of(&b["duration"])?)?;
                 }
-                here
+                Some(here)
             })
-            .collect();
-        (places, at)
+            .collect::<Option<Vec<_>>>()?;
+        Some((places, at))
     };
-    let mut even: Vec<i64> = Vec::new();
+    let mut even = Vec::new();
     for v in voices(measure).iter().filter(|v| plays(v)) {
-        for (b, at) in beats(v).iter().zip(starts(v).0) {
-            let d = Frac::of(&b["duration"]);
-            let off_grid = (d.n * feel.unit) % d.d != 0;
+        for (b, at) in beats(v).iter().zip(starts(v)?.0) {
+            let d = Frac::of(&b["duration"])?;
+            let off_grid = feel.unit % d.d != 0;
             if !truthy(&b["graceNote"]) && (off_grid || feel.plain && b["tuplet"].as_i64() == Some(2)) {
                 even.push(pair_of(at));
             }
         }
     }
-    let unit = Frac::new(1, feel.unit);
+    let unit = Frac { n: 1, d: feel.unit };
     voices(measure)
         .iter()
         .map(|v| {
-            let written = lengths(v);
+            let written = lengths(v)?;
             if !plays(v) {
-                return written;
+                return Some(written);
             }
-            let (places, total) = starts(v);
+            let (places, total) = starts(v)?;
             let sounding = |at: Frac| {
                 let pair = pair_of(at);
-                if even.contains(&pair) || total.less(Frac::new((pair + 1) * 2, feel.unit)) {
-                    return at;
+                if even.contains(&pair) || total.less(Frac::new((pair + 1) * 2, i128::from(feel.unit))?) {
+                    return Some(at);
                 }
-                let begin = Frac::new(pair * 2, feel.unit);
-                let into = at.minus(begin);
-                if unit.less(into) { begin.plus(unit.times(feel.first)).plus(into.minus(unit).times(feel.second)) } else { begin.plus(into.times(feel.first)) }
+                let begin = Frac::new(pair * 2, i128::from(feel.unit))?;
+                let into = at.minus(begin)?;
+                if unit.less(into) {
+                    begin.plus(unit.times(feel.first)?)?.plus(into.minus(unit)?.times(feel.second)?)
+                } else {
+                    begin.plus(into.times(feel.first)?)
+                }
             };
             beats(v)
                 .iter()
                 .zip(written.iter().zip(places))
-                .map(|(b, (d, at))| if truthy(&b["graceNote"]) { *d } else { sounding(at.plus(*d)).minus(sounding(at)) })
+                .map(|(b, (d, at))| {
+                    if truthy(&b["graceNote"]) {
+                        Some(*d)
+                    } else {
+                        sounding(at.plus(*d)?)?.minus(sounding(at)?)
+                    }
+                })
                 .collect()
         })
         .collect()
@@ -611,35 +628,37 @@ struct Place {
 
 /// The sounding length of every beat of a measure in whole notes, voice by voice: swung where the measure
 /// swings, and never longer than the measure's time signature (`total`).
-fn sounding_lengths(measure: &Value, total: f64, feel: Option<Feel>) -> Vec<Vec<f64>> {
+fn sounding_lengths(measure: &Value, total: f64, feel: Option<Feel>) -> Result<Vec<Vec<f64>>, &'static str> {
     let exact: Vec<Vec<Frac>> = match feel {
         Some(feel) => swung(measure, feel),
         None => voices(measure).iter().map(|v| beats(v).iter().map(|b| Frac::of(&b["duration"])).collect()).collect(),
-    };
-    exact.iter().map(|v| v.iter().map(|d| d.float().min(total)).collect()).collect()
+    }.ok_or(DURATION_OVERFLOW)?;
+    Ok(exact.iter().map(|v| v.iter().map(|d| d.float().min(total)).collect()).collect())
 }
 
 /// How much time the last note of a voice before measure `idx` can lend to grace notes that open the measure.
-fn room_before(track: &Value, sigs: &[[i64; 2]], feels: &[Option<Feel>], idx: usize, voice: usize) -> Option<f64> {
+fn room_before(track: &Value, sigs: &[[i64; 2]], feels: &[Option<Feel>], idx: usize, voice: usize) -> Result<Option<f64>, &'static str> {
     let ms = measures(track);
     (0..idx).rev().find_map(|k| {
         let bs = beats(voices(&ms[k]).get(voice)?);
         let last = bs.iter().rposition(|b| !truthy(&b["graceNote"]))?;
         let total = sigs[k][0] as f64 / sigs[k][1] as f64;
-        let lengths = sounding_lengths(&ms[k], total, feels[k]).swap_remove(voice);
-        let start: f64 = (0..last).filter(|&b| !truthy(&bs[b]["graceNote"])).map(|b| lengths[b]).sum();
-        Some(if last + 1 == bs.len() && start < total - EDGE { total - start } else { lengths[last] })
-    })
+        Some(sounding_lengths(&ms[k], total, feels[k]).map(|mut lengths| {
+            let lengths = lengths.swap_remove(voice);
+            let start: f64 = (0..last).filter(|&b| !truthy(&bs[b]["graceNote"])).map(|b| lengths[b]).sum();
+            if last + 1 == bs.len() && start < total - EDGE { total - start } else { lengths[last] }
+        }))
+    }).transpose()
 }
 
 /// Where every beat of a measure sounds, voice by voice, the way Songsterr's player places them: beats follow
 /// each other by their own lengths (after swing), grace notes take their time from a neighbour, and the last
 /// beat is cut at the bar line. `total` is the measure's time signature in whole notes; `lent` tells how much
 /// time the note before the measure can lend, by voice.
-fn beat_places(measure: &Value, total: f64, feel: Option<Feel>, first_measure: bool, lent: &dyn Fn(usize) -> Option<f64>) -> Vec<Vec<Place>> {
+fn beat_places(measure: &Value, total: f64, feel: Option<Feel>, first_measure: bool, lent: &dyn Fn(usize) -> Result<Option<f64>, &'static str>) -> Result<Vec<Vec<Place>>, &'static str> {
     voices(measure)
         .iter()
-        .zip(sounding_lengths(measure, total, feel))
+        .zip(sounding_lengths(measure, total, feel)?)
         .enumerate()
         .map(|(voice, (v, lengths))| {
             let bs = beats(v);
@@ -671,7 +690,7 @@ fn beat_places(measure: &Value, total: f64, feel: Option<Feel>, first_measure: b
                     (true, _) if j < bs.len() => Some(if j + 1 == bs.len() && out[j].start < total - EDGE { total - out[j].start } else { out[j].len }),
                     (true, _) => None,
                     (false, Some(p)) => Some(if p + 1 == bs.len() && out[p].start < total - EDGE { total - out[p].start } else { out[p].len }),
-                    (false, None) => lent(voice),
+                    (false, None) => lent(voice)?,
                 };
                 if let Some(room) = room {
                     let dots = (i..j).map(|k| bs[k]["dots"].as_i64().unwrap_or(0)).max().unwrap_or(0);
@@ -713,7 +732,7 @@ fn beat_places(measure: &Value, total: f64, feel: Option<Feel>, first_measure: b
                     place.len = (total - place.start).max(0.0);
                 }
             }
-            out
+            Ok(out)
         })
         .collect()
 }
@@ -721,23 +740,23 @@ fn beat_places(measure: &Value, total: f64, feel: Option<Feel>, first_measure: b
 /// The length of every written measure in whole notes: its time signature, whatever its beats add up to.
 /// Only a tab marked as starting with a pickup has a first measure as long as its longest voice, less the
 /// time its last note lends to grace notes that open the next measure.
-fn measure_lengths(track: &Value, sigs: &[[i64; 2]], feels: &[Option<Feel>]) -> Vec<f64> {
+fn measure_lengths(track: &Value, sigs: &[[i64; 2]], feels: &[Option<Feel>]) -> Result<Vec<f64>, &'static str> {
     let (ms, pickup) = (measures(track), truthy(&track["anacrusis"]));
     let total = |i: usize| sigs[i][0] as f64 / sigs[i][1] as f64;
     let is_grace = |b: &Value| truthy(&b["graceNote"]);
     (0..ms.len())
         .map(|i| {
             if !pickup || i != 0 && !truthy(&ms[i]["anacrusis"]) {
-                return total(i);
+                return Ok(total(i));
             }
-            let mut places = beat_places(&ms[i], total(i), feels[i], i == 0, &|_| None);
+            let mut places = beat_places(&ms[i], total(i), feels[i], i == 0, &|_| Ok(None))?;
             for (v, voice) in places.iter_mut().enumerate() {
                 let bs = beats(&voices(&ms[i])[v]);
                 // the next measure where this voice plays: its opening grace notes take their time from here
                 let (Some(last), Some(k)) = (bs.iter().rposition(|b| !is_grace(b)), (i + 1..ms.len()).find(|&k| voices(&ms[k]).get(v).is_some_and(|x| !beats(x).is_empty()))) else {
                     continue;
                 };
-                let lens = beat_places(&ms[k], total(k), feels[k], false, &|v| room_before(track, sigs, feels, k, v)).swap_remove(v);
+                let lens = beat_places(&ms[k], total(k), feels[k], false, &|v| room_before(track, sigs, feels, k, v))?.swap_remove(v);
                 let mut left = total(i) - voice[last].start;
                 for (_, grace) in beats(&voices(&ms[k])[v]).iter().zip(lens).take_while(|(b, _)| is_grace(b)).filter(|(b, _)| b["graceNote"].as_str() != Some("onBeat")) {
                     if last + 1 == bs.len() {
@@ -748,16 +767,16 @@ fn measure_lengths(track: &Value, sigs: &[[i64; 2]], feels: &[Option<Feel>]) -> 
                     }
                 }
             }
-            places.iter().map(|v| v.iter().map(|p| p.len).sum::<f64>()).fold(0.0, f64::max)
+            Ok(places.iter().map(|v| v.iter().map(|p| p.len).sum::<f64>()).fold(0.0, f64::max))
         })
         .collect()
 }
 
 /// Every played measure at the tab's own tempo. The tempo at any moment is the last change the playing has
 /// passed, so a repeat that jumps back keeps the tempo it left with; before the first change it is 100 bpm.
-pub fn walk(track: &Value, order: &[usize]) -> Vec<Slot> {
+pub fn walk(track: &Value, order: &[usize]) -> Result<Vec<Slot>, &'static str> {
     let sigs = signatures(track);
-    let lengths = measure_lengths(track, &sigs, &feels(track));
+    let lengths = measure_lengths(track, &sigs, &feels(track))?;
     let list = tempo_list(track, &sigs);
     // every change by where the playing meets it, in whole notes from the start
     let (mut changes, mut begins, mut at) = (Vec::new(), Vec::with_capacity(order.len()), 0.0f64);
@@ -788,7 +807,7 @@ pub fn walk(track: &Value, order: &[usize]) -> Vec<Slot> {
         let warp = if curve.len() == 2 || seconds <= 0.0 { Vec::new() } else { curve.iter().map(|(x, t)| (*x, t / seconds)).collect() };
         out.push(Slot { sig: sigs[idx], length: lengths[idx], seconds, bpm: start_bpm, warp });
     }
-    out
+    Ok(out)
 }
 
 /// Start time of every played measure plus the end of the last one, and how many had no sync point.
@@ -873,7 +892,7 @@ struct RawNote<'a> {
 }
 
 /// Every struck or tied note with its time, length and the Songsterr beat and note it came from.
-fn raw_notes<'a>(track: &'a Value, order: &[usize], slots: &[Slot], starts: &[f64], capo: i64) -> Vec<RawNote<'a>> {
+fn raw_notes<'a>(track: &'a Value, order: &[usize], slots: &[Slot], starts: &[f64], capo: i64) -> Result<Vec<RawNote<'a>>, &'static str> {
     let ms = measures(track);
     let strings = track["strings"].as_i64().unwrap_or(6);
     let (sigs, feels) = (signatures(track), feels(track));
@@ -896,12 +915,12 @@ fn raw_notes<'a>(track: &'a Value, order: &[usize], slots: &[Slot], starts: &[f6
             // nothing sounds before the tab starts
             starts[k] + (starts[k + 1] - starts[k]) * if length > 0.0 { slots[k].time_at(place.max(0.0) / length) } else { 0.0 }
         };
-        let places = beat_places(m, sigs[idx][0] as f64 / sigs[idx][1] as f64, feels[idx], idx == 0, &|voice| room_before(track, &sigs, &feels, idx, voice));
+        let places = beat_places(m, sigs[idx][0] as f64 / sigs[idx][1] as f64, feels[idx], idx == 0, &|voice| room_before(track, &sigs, &feels, idx, voice))?;
         for (voice, places) in voices(m).iter().zip(places) {
             for (beat, place) in beats(voice).iter().zip(places) {
                 let t = time(place.start);
                 let dur = time(place.start + place.len) - t;
-                let len = if truthy(&beat["graceNote"]) { Frac::new(1, 64) } else { Frac::of(&beat["duration"]) };
+                let len = if truthy(&beat["graceNote"]) { Frac { n: 1, d: 64 } } else { Frac::of(&beat["duration"]).ok_or(DURATION_OVERFLOW)? };
                 for n in beat["notes"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                     let (Some(s), Some(f)) = (n["string"].as_i64(), n["fret"].as_i64()) else {
                         continue;
@@ -927,11 +946,11 @@ fn raw_notes<'a>(track: &'a Value, order: &[usize], slots: &[Slot], starts: &[f6
         }
     }
     notes.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.s.cmp(&b.s)));
-    notes
+    Ok(notes)
 }
 
 /// A tied note lengthens the note before it on its string and passes on what it carries.
-fn merge_ties(notes: Vec<RawNote>) -> Vec<RawNote> {
+fn merge_ties(notes: Vec<RawNote>) -> Result<Vec<RawNote>, &'static str> {
     let mut last: HashMap<i64, usize> = HashMap::new();
     let mut out: Vec<RawNote> = Vec::with_capacity(notes.len());
     for n in notes {
@@ -940,7 +959,7 @@ fn merge_ties(notes: Vec<RawNote>) -> Vec<RawNote> {
         {
             let prev = &mut out[p];
             prev.dur = n.t + n.dur - prev.t;
-            prev.len = prev.len.plus(n.len);
+            prev.len = prev.len.plus(n.len).ok_or(DURATION_OVERFLOW)?;
             prev.tied = true;
             prev.bends.extend(n.bends);
             if let Some(slide) = n.note["slide"].as_str().filter(|s| !s.is_empty()) {
@@ -954,7 +973,7 @@ fn merge_ties(notes: Vec<RawNote>) -> Vec<RawNote> {
         last.insert(n.s, out.len());
         out.push(n);
     }
-    out
+    Ok(out)
 }
 
 /// (peak in semitones, intent, curve) from Guitar Pro bend points (tone 100 = a whole step).
@@ -1183,11 +1202,11 @@ pub fn tuning_offsets(track: &Value) -> Vec<i64> {
 }
 
 /// The chart of one track and how many notes and chords it holds.
-pub fn build_chart(track: &Value, starts: &[f64], name: &str) -> (Value, usize) {
+pub fn build_chart(track: &Value, starts: &[f64], name: &str) -> Result<(Value, usize), &'static str> {
     let strings = track["strings"].as_i64().unwrap_or(6).max(1) as usize;
     let capo = track["capo"].as_i64().unwrap_or(0);
     let order = unroll(track);
-    let notes = merge_ties(raw_notes(track, &order, &walk(track, &order), starts, capo));
+    let notes = merge_ties(raw_notes(track, &order, &walk(track, &order)?, starts, capo)?)?;
     let fields = chart_notes(&notes);
 
     let (mut singles, mut chords, mut templates, mut shapes) = (Vec::new(), Vec::new(), Vec::<Value>::new(), Vec::<Value>::new());
@@ -1255,7 +1274,7 @@ pub fn build_chart(track: &Value, starts: &[f64], name: &str) -> (Value, usize) 
         "handshapes": shapes,
         "templates": templates,
     });
-    (chart, count)
+    Ok((chart, count))
 }
 
 /// Sections from Songsterr's measure markers; when it has none, from the few text notes on beats.
@@ -1410,9 +1429,9 @@ mod tests {
     /// Songsterr's sound gets.
     fn played(track: &Value) -> (Vec<usize>, Vec<f64>, Vec<f64>) {
         let order = unroll(track);
-        let nominal: Vec<f64> = walk(track, &order).iter().map(|s| s.seconds).collect();
+        let nominal: Vec<f64> = walk(track, &order).unwrap().iter().map(|s| s.seconds).collect();
         let (starts, _) = slot_times(&nominal, &[]);
-        let (chart, _) = build_chart(track, &starts, "Bass");
+        let (chart, _) = build_chart(track, &starts, "Bass").unwrap();
         let mut times: Vec<f64> = ["notes", "chords"].iter().flat_map(|k| chart[*k].as_array().unwrap()).map(|n| n["t"].as_f64().unwrap()).collect();
         times.sort_by(f64::total_cmp);
         (order, starts, times)
@@ -1579,7 +1598,7 @@ mod tests {
             beat(4, 1, 5),
             {"duration": [1, 4], "notes": [{"rest": true}], "rest": true},
         ]}]}]));
-        let (chart, count) = build_chart(&track, &[10.0, 14.0], "Bass");
+        let (chart, count) = build_chart(&track, &[10.0, 14.0], "Bass").unwrap();
         assert_eq!(count, 2);
         assert_eq!(chart["tuning"], json!([-2, 0, 0, 0]));
         let notes = chart["notes"].as_array().unwrap();
@@ -1601,7 +1620,7 @@ mod tests {
                 {"duration": [1, 8], "chord": {"text": "E5"}, "notes": [{"string": 5, "fret": 0}, {"string": 4, "fret": 2}]},
             ]}]},
         ]});
-        let (chart, count) = build_chart(&track, &[0.0, 4.0], "Lead");
+        let (chart, count) = build_chart(&track, &[0.0, 4.0], "Lead").unwrap();
         assert_eq!(count, 5);
         let notes = chart["notes"].as_array().unwrap();
         assert_eq!(notes[1]["ho"], json!(true));
@@ -1631,7 +1650,7 @@ mod tests {
         let mut track = track;
         track["automations"] = json!({"tempo": [{"measure": 0, "position": 0, "bpm": 90, "type": 4}]});
         let order = unroll(&track);
-        let slots = walk(&track, &order);
+        let slots = walk(&track, &order).unwrap();
         assert_eq!((slots[0].sig, slots[0].seconds, slots[0].bpm), ([3, 4], 2.0, 90.0));
         let grid = timeline(&slots, &[0.0, 3.0], Vec::new());
         assert_eq!(grid["beats"], json!([{"time": 0.0, "measure": 1}, {"time": 1.0, "measure": -1}, {"time": 2.0, "measure": -1}]));
