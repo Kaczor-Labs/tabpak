@@ -18,6 +18,11 @@ tabpak convert <score.json> --audio <file>   convert without the network
     --out <folder>           where the file goes (default: ~/quickRS-songs)
     --offset <seconds>       move every note by a finite number of seconds (negative: earlier)";
 
+pub fn parse_offset(text: &str) -> Result<f64, &'static str> {
+    text.parse::<f64>().ok().filter(|offset| offset.is_finite())
+        .ok_or("--offset takes finite seconds, like -0.03")
+}
+
 fn song_of(text: &str, get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync)) -> Result<convert::Song, String> {
     let id = songsterr::song_id_of(text).ok_or("That isn't a Songsterr link or song number.")?;
     convert::load_song_with(id, get)
@@ -81,10 +86,7 @@ pub fn run_with(args: &[String], get: &(impl Fn(&str) -> Result<Vec<u8>, String>
                     }
                     "--video" => req.source = Source::Video(value()?.clone()),
                     "--out" => req.out_dir = PathBuf::from(value()?),
-                    "--offset" => {
-                        req.offset = value()?.parse::<f64>().ok().filter(|offset| offset.is_finite())
-                            .ok_or("--offset takes finite seconds, like -0.03")?;
-                    }
+                    "--offset" => req.offset = parse_offset(value()?)?,
                     other => return Err(format!("unknown option {other}\n\n{USAGE}")),
                 }
             }

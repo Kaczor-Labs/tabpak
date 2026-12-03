@@ -102,6 +102,14 @@ enum Job {
     Failed(String),
 }
 
+fn offset_seconds(source: &Source, offset_ms: &str) -> Result<f64, &'static str> {
+    let offset_ms = offset_ms.trim();
+    if !matches!(source, Source::File(_)) || offset_ms.is_empty() {
+        return Ok(0.0);
+    }
+    tabpak::cli::parse_offset(&offset_ms.replace(',', ".")).map(|ms| ms / 1000.0)
+}
+
 pub struct App {
     prefs: Prefs,
     query: String,
@@ -403,11 +411,13 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context) {
         let (Stage::Song(loaded), Some(source)) = (&self.stage, self.source()) else { return };
-        let offset = self.offset_ms.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0) / 1000.0;
-        if !offset.is_finite() {
-            self.job = Job::Failed("In My file, enter a finite shift in ms, like 30 or -30.".into());
-            return;
-        }
+        let offset = match offset_seconds(&source, &self.offset_ms) {
+            Ok(offset) => offset,
+            Err(error) => {
+                self.job = Job::Failed(error.into());
+                return;
+            }
+        };
         let parts = loaded.song.parts.iter().zip(&loaded.picked).filter(|(_, on)| **on).map(|(p, _)| p.index).collect();
         let req = Request { parts, source, out_dir: self.prefs.songs_dir.clone(), offset };
         let song = loaded.song.clone();
@@ -1002,6 +1012,24 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_offset_rejects_invalid_file_text() {
+        let source = Source::File(PathBuf::from("audio.wav"));
+        for text in ["abc", "NaN", "inf"] {
+            assert_eq!(offset_seconds(&source, text), Err("--offset takes finite seconds, like -0.03"));
+        }
+        assert_eq!(offset_seconds(&source, " "), Ok(0.0));
+        assert_eq!(offset_seconds(&source, " -30,5 "), Ok(-0.0305));
+    }
+
+    #[test]
+    fn desktop_offset_ignores_hidden_text() {
+        let offsets = [Source::Recording, Source::Songsterr].map(|source| {
+            ["NaN", "250"].map(|text| offset_seconds(&source, text))
+        });
+        assert_eq!(offsets, [[Ok(0.0); 2]; 2]);
+    }
 
     #[test]
     fn a_conversion_left_behind_does_not_answer_for_the_next_one() {
