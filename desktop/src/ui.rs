@@ -403,8 +403,12 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context) {
         let (Stage::Song(loaded), Some(source)) = (&self.stage, self.source()) else { return };
-        let parts = loaded.song.parts.iter().zip(&loaded.picked).filter(|(_, on)| **on).map(|(p, _)| p.index).collect();
         let offset = self.offset_ms.trim().replace(',', ".").parse::<f64>().unwrap_or(0.0) / 1000.0;
+        if !offset.is_finite() {
+            self.job = Job::Failed("In My file, enter a finite shift in ms, like 30 or -30.".into());
+            return;
+        }
+        let parts = loaded.song.parts.iter().zip(&loaded.picked).filter(|(_, on)| **on).map(|(p, _)| p.index).collect();
         let req = Request { parts, source, out_dir: self.prefs.songs_dir.clone(), offset };
         let song = loaded.song.clone();
         let ticket = self.begin_job();

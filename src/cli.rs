@@ -11,11 +11,12 @@ tabpak info <link or id>     list the song's parts
 tabpak search <words>        find songs on Songsterr
 tabpak convert <link or id>  write the feedpak
 tabpak convert <score.json> --audio <file>   convert without the network
-    --only bass|guitar       convert only these parts (default: the kind the link names, else all)
+    --only bass|guitar|all   convert these parts (default: the kind the link names, else all)
+                            if repeated, the last --only wins
     --audio recording|songsterr|<file>   where the sound comes from (default: recording)
     --video <YouTube id>     take the recording and its sync from this video
     --out <folder>           where the file goes (default: ~/quickRS-songs)
-    --offset <seconds>       move every note later (negative: earlier)";
+    --offset <seconds>       move every note by a finite number of seconds (negative: earlier)";
 
 fn song_of(text: &str, get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync)) -> Result<convert::Song, String> {
     let id = songsterr::song_id_of(text).ok_or("That isn't a Songsterr link or song number.")?;
@@ -56,21 +57,19 @@ pub fn run_with(args: &[String], get: &(impl Fn(&str) -> Result<Vec<u8>, String>
             let link = args.get(1).ok_or(USAGE)?;
             let path = Path::new(link);
             let local = !link.contains("://") && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-            let song = if local { convert::load_score(path)? } else { song_of(link, get)? };
             let mut kind = match (!local).then(|| songsterr::instrument_in_link(link)).flatten() {
                 Some("bass") => Some(Kind::Bass),
                 _ => None,
             };
             let mut req = Request { parts: Vec::new(), source: Source::Recording, out_dir: convert::default_songs_dir(), offset: 0.0 };
-            let mut all = false;
             let mut rest = args[2..].iter();
             while let Some(flag) = rest.next() {
                 let mut value = || rest.next().ok_or_else(|| format!("{flag} needs a value\n\n{USAGE}"));
                 match flag.as_str() {
-                    "--only" => match value()?.as_str() {
-                        "bass" => kind = Some(Kind::Bass),
-                        "guitar" => kind = Some(Kind::Guitar),
-                        "all" => all = true,
+                    "--only" => kind = match value()?.as_str() {
+                        "bass" => Some(Kind::Bass),
+                        "guitar" => Some(Kind::Guitar),
+                        "all" => None,
                         other => return Err(format!("--only takes bass, guitar or all, not {other}")),
                     },
                     "--audio" => {
@@ -82,11 +81,15 @@ pub fn run_with(args: &[String], get: &(impl Fn(&str) -> Result<Vec<u8>, String>
                     }
                     "--video" => req.source = Source::Video(value()?.clone()),
                     "--out" => req.out_dir = PathBuf::from(value()?),
-                    "--offset" => req.offset = value()?.parse().map_err(|_| "--offset takes seconds, like -0.03")?,
+                    "--offset" => {
+                        req.offset = value()?.parse::<f64>().ok().filter(|offset| offset.is_finite())
+                            .ok_or("--offset takes finite seconds, like -0.03")?;
+                    }
                     other => return Err(format!("unknown option {other}\n\n{USAGE}")),
                 }
             }
-            req.parts = song.parts_of(if all { None } else { kind });
+            let song = if local { convert::load_score(path)? } else { song_of(link, get)? };
+            req.parts = song.parts_of(kind);
             eprintln!("{} - {}", song.artist, song.title);
             let mut last = (Step::Audio, -1i32);
             let done = convert::convert_with(&song, &req, get, &mut |step, fraction| {

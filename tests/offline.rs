@@ -1,10 +1,11 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use tabpak::{cli, feedpak};
+use tabpak::{cli, convert, feedpak};
 use zip::ZipArchive;
 
 struct TempDir(PathBuf);
@@ -38,6 +39,94 @@ fn notes(value: &Value) -> Vec<(f64, i64, i64, f64)> {
             )
         })
         .collect()
+}
+
+fn offline_convert(songs_dir: &Path) -> Command {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tabpak"));
+    command
+        .arg("convert")
+        .arg(root.join("tests/fixtures/offline-score.json"))
+        .arg("--audio")
+        .arg(root.join("harness/fixtures/file.wav"))
+        .arg("--out")
+        .arg(songs_dir);
+    command
+}
+
+#[test]
+fn cli_rejects_non_finite_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let songs_dir = dir.path().join("songs");
+    let outputs = ["NaN", "inf", "-inf"].map(|offset| {
+        offline_convert(&songs_dir)
+            .args(["--offset", offset])
+            .output()
+            .unwrap()
+    });
+    assert_eq!(
+        outputs.each_ref().map(|output| output.status.code()),
+        [Some(1); 3]
+    );
+    assert!(!songs_dir.exists());
+    for output in outputs {
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--offset takes finite seconds"));
+    }
+}
+
+#[test]
+fn conversion_rejects_non_finite_offsets_before_audio() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture: Value =
+        serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
+    let song = convert::song_from(
+        &fixture["meta"],
+        fixture["tracks"].as_array().unwrap().clone(),
+        Vec::new(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for offset in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let request = convert::Request {
+            parts: song.parts_of(None),
+            source: convert::Source::File(root.join("harness/fixtures/file.wav")),
+            out_dir: dir.path().join("songs"),
+            offset,
+        };
+        let error = convert::convert_with(
+            &song,
+            &request,
+            &|_| panic!("unexpected request"),
+            &mut |_, _| {
+                panic!("conversion started with offset {offset}");
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "The offset must be a finite number of seconds.");
+        assert!(!request.out_dir.exists());
+    }
+}
+
+#[test]
+fn cli_uses_the_last_only_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    for (first, last, expected) in [
+        ("all", "bass", &["Low strings"][..]),
+        ("bass", "all", &["High strings", "Low strings"][..]),
+    ] {
+        let output = offline_convert(dir.path())
+            .args(["--only", first, "--only", last])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let saved = feedpak::list_saved(dir.path());
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].parts, expected, "--only {first} --only {last}");
+    }
 }
 
 #[test]
