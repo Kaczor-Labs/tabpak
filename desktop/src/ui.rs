@@ -81,9 +81,12 @@ pub fn quickrs_theme() -> ThemeName {
         .unwrap_or(ThemeName::Midnight)
 }
 
+/// A loaded song and its cover picture as JPEG bytes, if it has one.
+type SongWithCover = (Song, Option<Vec<u8>>);
+
 enum Msg {
     Hits(u64, Result<Vec<SearchHit>, String>),
-    Song(u64, Result<(Song, Option<Vec<u8>>), String>),
+    Song(u64, Box<Result<SongWithCover, String>>),
     Step(u64, Step, f32),
     Done(u64, Box<Result<Done, String>>),
     Saved(Vec<Saved>),
@@ -161,7 +164,7 @@ fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -465,7 +468,7 @@ impl App {
                     .find_map(|v| tabpak::audio::cover(&v.id));
                 (song, cover)
             });
-            let _ = tx.send(Msg::Song(ticket, found));
+            let _ = tx.send(Msg::Song(ticket, Box::new(found)));
             ctx.request_repaint();
         });
     }
@@ -552,7 +555,7 @@ impl App {
                         )),
                     }
                 }
-                Msg::Song(ticket, found) if ticket == self.ticket => match found {
+                Msg::Song(ticket, found) if ticket == self.ticket => match *found {
                     Ok((song, cover)) => {
                         let kind = match songsterr::instrument_in_link(&self.asked) {
                             Some("bass") => Some(Kind::Bass),

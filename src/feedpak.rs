@@ -242,7 +242,7 @@ pub fn list_saved(dir: &Path) -> Vec<Saved> {
         .filter(|p| p.extension().is_some_and(|e| e == "feedpak") && p.is_file())
         .filter_map(|p| read_saved(&p))
         .collect();
-    found.sort_by(|a, b| b.modified.cmp(&a.modified));
+    found.sort_by_key(|s| std::cmp::Reverse(s.modified));
     found
 }
 

@@ -1412,9 +1412,12 @@ fn time_of(f: &Map<String, Value>) -> f64 {
     f.get("t").and_then(Value::as_f64).unwrap_or(0.0)
 }
 
+/// A note's time with the lowest and highest fret it touches.
+type FretSpan = (f64, i64, i64);
+
 /// Where the fretting hand sits: a four-fret box that moves only when a note falls outside it.
 fn anchors_for(notes: &[RawNote], fields: &[Map<String, Value>], starts: &[f64]) -> Vec<Value> {
-    let mut per_slot: Vec<(usize, Vec<(f64, i64, i64)>)> = Vec::new();
+    let mut per_slot: Vec<(usize, Vec<FretSpan>)> = Vec::new();
     let mut slot_index: HashMap<usize, usize> = HashMap::new();
     for (n, f) in notes.iter().zip(fields) {
         let frets: Vec<i64> = [int_of(f, "f"), int_of(f, "sl"), int_of(f, "slu")]
@@ -1433,7 +1436,7 @@ fn anchors_for(notes: &[RawNote], fields: &[Map<String, Value>], starts: &[f64])
     let mut anchors: Vec<(f64, i64, i64)> = Vec::new();
     let mut hand: Option<(i64, i64)> = None; // (fret, width)
     let inside = |hand: Option<(i64, i64)>, lo: i64, hi: i64| {
-        hand.is_some_and(|(fret, width)| fret <= lo && hi <= fret + width - 1)
+        hand.is_some_and(|(fret, width)| fret <= lo && hi < fret + width)
     };
     for (slot, events) in &per_slot {
         let lo = events.iter().map(|e| e.1).min().unwrap_or(1);
@@ -1660,11 +1663,9 @@ pub fn section_marks(tracks: &[&Value], order: &[usize], starts: &[f64]) -> Vec<
 
 /// The song's grid: tempo and time-signature changes, every beat, the sections.
 pub fn timeline(slots: &[Slot], starts: &[f64], sections: Vec<Value>) -> Value {
-    let (mut beats, mut tempos, mut signatures): (
-        Vec<Value>,
-        Vec<(f64, f64)>,
-        Vec<(f64, [i64; 2])>,
-    ) = (Vec::new(), Vec::new(), Vec::new());
+    let mut beats: Vec<Value> = Vec::new();
+    let mut tempos: Vec<(f64, f64)> = Vec::new();
+    let mut signatures: Vec<(f64, [i64; 2])> = Vec::new();
     for (slot, m) in slots.iter().enumerate() {
         let (t0, t1) = (starts[slot], starts[slot + 1]);
         // a pickup measure is shorter than its signature: it gets only the beats that start inside it
