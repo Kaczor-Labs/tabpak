@@ -52,13 +52,16 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
+      # Clippy and Test run even when an earlier check fails, so one red check hides no other.
       - name: Format
         run: cargo fmt --all --check
 
       - name: Clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
+        if: ${{ !cancelled() }}
         run: cargo test --workspace --locked
 
   secrets:
