@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::chart;
 use crate::songsterr;
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -113,6 +114,8 @@ impl Score {
                 ));
             }
             data["strings"] = Value::from(strings);
+            chart::validate_score_numbers(&mut data)
+                .map_err(|error| format!("Track {id} {error}"))?;
             fretted.push(Track { id, name, data });
         }
         let sync = value

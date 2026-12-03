@@ -10,6 +10,8 @@ use crate::songsterr::is_bass_program;
 const GUITAR_OPEN: [i64; 6] = [40, 45, 50, 55, 59, 64]; // E2 A2 D3 G3 B3 E4, lowest string first
 const BASS_OPEN: [i64; 6] = [28, 33, 38, 43, 47, 52];
 const MAX_FRET: i64 = 24;
+const MAX_SIGNATURE_COMPONENT: i64 = 64;
+const MAX_DURATION_COMPONENT: i64 = 4096;
 /// Notes this long (of a whole note) or longer get a sustain tail.
 const SUSTAIN_FROM: Frac = Frac { n: 3, d: 16 };
 
@@ -92,6 +94,52 @@ fn voices(measure: &Value) -> &[Value] {
 
 fn measures(track: &Value) -> &[Value] {
     track["measures"].as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn valid_number_pair(pair: &Value, max: i64) -> bool {
+    (0..2).all(|i| pair[i].as_i64().is_some_and(|n| (1..=max).contains(&n)))
+}
+
+pub(crate) fn validate_score_numbers(track: &mut Value) -> Result<(), String> {
+    for (index, measure) in measures(track).iter().enumerate() {
+        let signature = &measure["signature"];
+        if !signature.is_null() && !valid_number_pair(signature, MAX_SIGNATURE_COMPONENT) {
+            return Err(format!(
+                "has an invalid time signature in measure {}. Use integers from 1 to {MAX_SIGNATURE_COMPONENT}.",
+                index + 1
+            ));
+        }
+        for beat in voices(measure).iter().flat_map(beats) {
+            let duration = &beat["duration"];
+            if !duration.is_null() && !valid_number_pair(duration, MAX_DURATION_COMPONENT) {
+                return Err(format!(
+                    "has an invalid beat duration in measure {}. Use integers from 1 to {MAX_DURATION_COMPONENT}.",
+                    index + 1
+                ));
+            }
+        }
+    }
+
+    let mut first = None;
+    for entry in track["automations"]["tempo"].as_array().into_iter().flatten() {
+        let Some(tempo) = Tempo::of(entry) else { continue };
+        let raw_measure = &entry["measure"];
+        if !raw_measure.is_null() && raw_measure.as_i64().is_none()
+            || tempo.measure.checked_sub(*first.get_or_insert(tempo.measure)).is_none()
+        {
+            return Err("has a tempo measure outside the supported range.".into());
+        }
+    }
+
+    if let Some(capo) = track.get_mut("capo").filter(|value| !value.is_null()) {
+        let fret = capo
+            .as_i64()
+            .map(|value| value.clamp(0, MAX_FRET))
+            .or_else(|| capo.as_u64().map(|_| MAX_FRET))
+            .ok_or("needs an integer capo.")?;
+        *capo = Value::from(fret);
+    }
+    Ok(())
 }
 
 /// The time signature of every written measure: its own, else the one before it, else 4/4.
@@ -866,7 +914,7 @@ fn raw_notes<'a>(track: &'a Value, order: &[usize], slots: &[Slot], starts: &[f6
                         dur,
                         len,
                         s: strings - 1 - s,
-                        f: (f + capo).min(MAX_FRET + capo),
+                        f: f.min(MAX_FRET).saturating_add(capo).max(0),
                         slot,
                         beat,
                         note: n,

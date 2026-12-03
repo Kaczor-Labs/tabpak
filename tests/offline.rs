@@ -271,3 +271,94 @@ fn offline_score_converts_and_appears_in_saved_songs() {
     assert!(error.contains("larger than 64 MiB"), "{error}");
     assert_eq!(requests.load(Ordering::Relaxed), 0);
 }
+
+fn convert_score(
+    case: &str,
+    edit: impl FnOnce(&mut Value),
+    check: impl FnOnce(Result<String, String>),
+) {
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("tabpak-offline-{}-{case}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let mut score: Value =
+        serde_json::from_str(include_str!("fixtures/offline-score.json")).unwrap();
+    edit(&mut score["tracks"][0]["data"]);
+    let path = dir.0.join("score.json");
+    fs::write(&path, score.to_string()).unwrap();
+    let audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/fixtures/file.wav");
+    check(cli::run_with(
+        &[
+            "convert".into(),
+            path.to_str().unwrap().into(),
+            "--audio".into(),
+            audio.to_str().unwrap().into(),
+            "--out".into(),
+            dir.0.to_str().unwrap().into(),
+        ],
+        &|_| panic!("offline conversion made a request"),
+    ));
+}
+
+#[test]
+fn offline_score_rejects_out_of_range_duration() {
+    convert_score(
+        "duration",
+        |track| {
+            track["measures"][0]["voices"][0]["beats"][0]["duration"] = json!([i64::MIN, -1]);
+        },
+        |result| assert!(result.unwrap_err().contains("beat duration")),
+    );
+}
+
+#[test]
+fn offline_score_rejects_oversized_signature() {
+    for (case, signature) in [("numerator", [65, 4]), ("denominator", [4, 65])] {
+        convert_score(
+            case,
+            |track| track["measures"][0]["signature"] = json!(signature),
+            |result| match result {
+                Err(error) => assert!(error.contains("time signature"), "{error}"),
+                Ok(path) => {
+                    let mut pack = ZipArchive::new(File::open(path).unwrap()).unwrap();
+                    let grid: Value =
+                        serde_json::from_str(&entry(&mut pack, "song_timeline.json")).unwrap();
+                    let count = grid["beats"].as_array().unwrap().len();
+                    panic!("oversized time signature was accepted and emitted {count} beats");
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn offline_score_caps_capo_and_keeps_frets_nonnegative() {
+    convert_score(
+        "capo",
+        |track| {
+            track["capo"] = json!(i64::MAX);
+            track["measures"][0]["voices"][1]["beats"][1]["notes"][0]["fret"] = json!(-25);
+        },
+        |result| {
+            let mut pack = ZipArchive::new(File::open(result.unwrap()).unwrap()).unwrap();
+            let chart: Value =
+                serde_json::from_str(&entry(&mut pack, "arrangements/lead.json")).unwrap();
+            assert_eq!(chart["capo"], 24);
+            assert_eq!(chart["notes"][0]["f"], 27);
+            assert_eq!(chart["notes"][1]["f"], 0);
+        },
+    );
+}
+
+#[test]
+fn offline_score_rejects_overflowing_tempo_measure() {
+    convert_score(
+        "tempo",
+        |track| {
+            track["automations"]["tempo"] = json!([
+                {"measure": 1, "bpm": 120},
+                {"measure": i64::MIN, "bpm": 100}
+            ]);
+        },
+        |result| assert!(result.unwrap_err().contains("tempo measure")),
+    );
+}
