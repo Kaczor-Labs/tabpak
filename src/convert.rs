@@ -425,6 +425,9 @@ fn convert_with_processing(
     report: &mut dyn FnMut(Step, f32),
     processing: &Processing<'_>,
 ) -> Result<Done, String> {
+    if !req.offset.is_finite() {
+        return Err("The offset must be a finite number of seconds.".into());
+    }
     if song.score_id.is_some() && !matches!(req.source, Source::File(_)) {
         return Err("A local score needs its own audio file. Use --audio <file>.".into());
     }

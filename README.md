@@ -70,11 +70,11 @@ Songsterr stem processing uses up to four workers. Set `TABPAK_STEM_WORKERS=1` t
 
 | Flag | Meaning |
 | --- | --- |
-| `--only bass\|guitar` | Convert only these parts. Without it: the kind the link names, else all. |
+| `--only bass\|guitar\|all` | Convert these parts. The last `--only` wins. Without it: the kind the link names, else all. |
 | `--audio recording\|songsterr\|<file>` | Where the sound comes from. Without it: `recording`. |
 | `--video <YouTube id>` | Take the recording and its sync from this video. |
 | `--out <folder>` | Where the file goes. Without it: `~/quickRS-songs`. |
-| `--offset <seconds>` | Move every note later; a negative number moves them earlier. |
+| `--offset <seconds>` | Move every note by a finite number of seconds. Negative values move notes earlier. |
 
 ## Map of the repo
 
