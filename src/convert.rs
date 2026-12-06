@@ -324,7 +324,9 @@ fn song_from_document(
         .filter(|v| v["status"].as_str().unwrap_or("done") == "done")
         .filter_map(|v| {
             Some(Video {
-                id: v["videoId"].as_str().filter(|s| !s.is_empty())?.to_string(),
+                id: audio::validate_video_id(v["videoId"].as_str()?)
+                    .ok()?
+                    .to_string(),
                 feature: v["feature"].as_str().map(str::to_string),
                 points: v["points"]
                     .as_array()
@@ -1299,6 +1301,23 @@ mod tests {
                 Err("the response body is larger than request limit: 67108864".into()),
             )
         );
+    }
+
+    #[test]
+    fn videos_with_a_bad_id_are_left_out_of_the_song() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
+        let videos = ["abcXYZ01234", "../../../..", "%(ext)s0123", ""]
+            .map(|id| json!({"videoId": id}))
+            .to_vec();
+        let song = song_from(
+            &fixture["meta"],
+            fixture["tracks"].as_array().unwrap().clone(),
+            videos,
+        )
+        .unwrap();
+        let ids: Vec<&str> = song.videos.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, ["abcXYZ01234"]);
     }
 
     #[test]

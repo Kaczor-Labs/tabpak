@@ -80,12 +80,26 @@ fn last_line(stderr: &[u8]) -> String {
     line.split(". ").next().unwrap_or(line).to_string()
 }
 
+/// A YouTube video ID is 11 letters, digits, `_` or `-`; anything else must not reach yt-dlp or a URL.
+pub fn validate_video_id(id: &str) -> Result<&str, &'static str> {
+    if id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(id)
+    } else {
+        Err("That isn't a YouTube video ID. Use the 11 characters after v= in the video's link.")
+    }
+}
+
 /// Download a YouTube video's audio into `dir`; `progress` gets 0 to 1.
 pub fn download(
     video_id: &str,
     dir: &Path,
     progress: &mut dyn FnMut(f32),
 ) -> Result<PathBuf, String> {
+    validate_video_id(video_id)?;
     let mut child = tool("yt-dlp")?
         .args([
             "--no-warnings",
@@ -740,6 +754,7 @@ pub(crate) fn cover_with(
     video_id: &str,
     get: &impl Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Option<Vec<u8>> {
+    validate_video_id(video_id).ok()?;
     let raw = get(&format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")).ok()?;
     square_jpeg(&raw, 600)
 }
@@ -775,6 +790,43 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_id_is_eleven_url_safe_ascii_characters() {
+        for id in ["abcXYZ01234", "-_-_-_-_-_-", "a1B2c3D4e5F"] {
+            assert_eq!(validate_video_id(id), Ok(id));
+        }
+        for id in [
+            "",
+            "abcXYZ0123",
+            "abcXYZ012345",
+            "abc/XYZ0123",
+            "../../../..",
+            "..abcXYZ012",
+            "%(ext)s0123",
+            "abc%2FXYZ01",
+            "abc&XYZ0123",
+            "abc?XYZ0123",
+            "abc XYZ0123",
+            "abcXYZ0123\n",
+            "\tabcXYZ0123",
+            "ąbcXYZ0123",
+            "ąbcXYZ01234",
+        ] {
+            assert!(validate_video_id(id).is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_bad_video_id_reaches_neither_yt_dlp_nor_a_url() {
+        let get = |url: &str| -> Result<Vec<u8>, String> { panic!("unexpected request: {url}") };
+        assert!(cover_with("../../../..", &get).is_none());
+        assert!(
+            download("%(ext)s0123", Path::new("."), &mut |_| {})
+                .unwrap_err()
+                .contains("YouTube video ID")
+        );
+    }
 
     #[test]
     fn onset_uses_final_peak_and_exact_gap_and_lookahead_windows() {
