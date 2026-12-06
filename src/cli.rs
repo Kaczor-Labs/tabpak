@@ -149,7 +149,10 @@ pub fn run_with(
                             file => Source::File(PathBuf::from(file)),
                         }
                     }
-                    "--video" => req.source = Source::Video(value()?.clone()),
+                    "--video" => {
+                        req.source =
+                            Source::Video(crate::audio::validate_video_id(value()?)?.to_string())
+                    }
                     "--out" => req.out_dir = PathBuf::from(value()?),
                     "--offset" => req.offset = parse_offset(value()?)?,
                     other => return Err(format!("unknown option {other}\n\n{USAGE}")),
@@ -202,4 +205,15 @@ pub fn run_with(
         _ => return Err(USAGE.into()),
     }
     Ok(out.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn convert_refuses_a_bad_video_id_before_any_request() {
+        let args = ["convert", "1", "--video", "abc/XYZ0123"].map(String::from);
+        let get = |url: &str| -> Result<Vec<u8>, String> { panic!("unexpected request: {url}") };
+        let error = super::run_with(&args, &get).unwrap_err();
+        assert!(error.contains("YouTube video ID"), "{error}");
+    }
 }

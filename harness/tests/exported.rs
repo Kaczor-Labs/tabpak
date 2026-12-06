@@ -63,7 +63,7 @@ fn export_with_report(
     let calls = Mutex::new(BTreeMap::new());
     let get = |url: &str| {
         *calls.lock().unwrap().entry(url.to_owned()).or_insert(0) += 1;
-        if url == "https://i.ytimg.com/vi/fixture/hqdefault.jpg" {
+        if url == "https://i.ytimg.com/vi/fixture0001/hqdefault.jpg" {
             return Ok(include_bytes!("../fixtures/cover.jpg").to_vec());
         }
         let name = url
@@ -75,7 +75,8 @@ fn export_with_report(
         fs::read(inputs.join(format!("{name}.opus"))).map_err(|error| error.to_string())
     };
     let path = convert_with(&song, &request, &get, report).unwrap().path;
-    let mut expected = BTreeMap::from([("https://i.ytimg.com/vi/fixture/hqdefault.jpg".into(), 1)]);
+    let mut expected =
+        BTreeMap::from([("https://i.ytimg.com/vi/fixture0001/hqdefault.jpg".into(), 1)]);
     for index in 0..stem_count {
         expected.insert(
             format!("https://audio4-1.songsterr.com/1/1/fixture/100/s/{index}.opus"),

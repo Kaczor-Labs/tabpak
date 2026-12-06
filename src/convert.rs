@@ -324,7 +324,9 @@ fn song_from_document(
         .filter(|v| v["status"].as_str().unwrap_or("done") == "done")
         .filter_map(|v| {
             Some(Video {
-                id: v["videoId"].as_str().filter(|s| !s.is_empty())?.to_string(),
+                id: audio::validate_video_id(v["videoId"].as_str()?)
+                    .ok()?
+                    .to_string(),
                 feature: v["feature"].as_str().map(str::to_string),
                 points: v["points"]
                     .as_array()
@@ -544,6 +546,9 @@ fn convert_with_processing(
 ) -> Result<Done, String> {
     if !req.offset.is_finite() {
         return Err("The offset must be a finite number of seconds.".into());
+    }
+    if let Source::Video(id) = &req.source {
+        audio::validate_video_id(id)?;
     }
     if song.score_id.is_some() && !matches!(req.source, Source::File(_)) {
         return Err("A local score needs its own audio file. Use --audio <file>.".into());
@@ -1299,6 +1304,49 @@ mod tests {
                 Err("the response body is larger than request limit: 67108864".into()),
             )
         );
+    }
+
+    #[test]
+    fn videos_with_a_bad_id_are_left_out_of_the_song() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
+        let videos = ["abcXYZ01234", "../../../..", "%(ext)s0123", ""]
+            .map(|id| json!({"videoId": id}))
+            .to_vec();
+        let song = song_from(
+            &fixture["meta"],
+            fixture["tracks"].as_array().unwrap().clone(),
+            videos,
+        )
+        .unwrap();
+        let ids: Vec<&str> = song.videos.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, ["abcXYZ01234"]);
+    }
+
+    #[test]
+    fn a_bad_wanted_video_id_fails_before_any_audio() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
+        let song = song_from(
+            &fixture["meta"],
+            fixture["tracks"].as_array().unwrap().clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        let request = Request {
+            parts: song.parts_of(None),
+            source: Source::Video("abc/XYZ0123".into()),
+            out_dir: std::env::temp_dir(),
+            offset: 0.0,
+        };
+        let error = convert_with(
+            &song,
+            &request,
+            &|url| panic!("unexpected request: {url}"),
+            &mut |_, _| panic!("conversion started"),
+        )
+        .unwrap_err();
+        assert_eq!(error, audio::validate_video_id("").unwrap_err());
     }
 
     #[test]

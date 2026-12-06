@@ -68,7 +68,7 @@ def song(path, playable, backing):
         "songId": 1, "revisionId": 1, "title": "Synthetic Tab", "artist": "Test Band",
         "audioV4": "fixture", "tracks": entries,
     }
-    videos = [{"videoId": "fixture", "points": [0.5, 1.5, 2.5]}]
+    videos = [{"videoId": "fixture0001", "points": [0.5, 1.5, 2.5]}]
     rows = ",\n    ".join(json.dumps(track) for track in tracks)
     path.write_text(
         f'{{\n  "meta": {json.dumps(meta)},\n  "tracks": [\n    {rows}\n  ],'
