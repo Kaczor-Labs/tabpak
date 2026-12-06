@@ -547,6 +547,9 @@ fn convert_with_processing(
     if !req.offset.is_finite() {
         return Err("The offset must be a finite number of seconds.".into());
     }
+    if let Source::Video(id) = &req.source {
+        audio::validate_video_id(id)?;
+    }
     if song.score_id.is_some() && !matches!(req.source, Source::File(_)) {
         return Err("A local score needs its own audio file. Use --audio <file>.".into());
     }
@@ -1318,6 +1321,32 @@ mod tests {
         .unwrap();
         let ids: Vec<&str> = song.videos.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, ["abcXYZ01234"]);
+    }
+
+    #[test]
+    fn a_bad_wanted_video_id_fails_before_any_audio() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
+        let song = song_from(
+            &fixture["meta"],
+            fixture["tracks"].as_array().unwrap().clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        let request = Request {
+            parts: song.parts_of(None),
+            source: Source::Video("abc/XYZ0123".into()),
+            out_dir: std::env::temp_dir(),
+            offset: 0.0,
+        };
+        let error = convert_with(
+            &song,
+            &request,
+            &|url| panic!("unexpected request: {url}"),
+            &mut |_, _| panic!("conversion started"),
+        )
+        .unwrap_err();
+        assert_eq!(error, audio::validate_video_id("").unwrap_err());
     }
 
     #[test]
