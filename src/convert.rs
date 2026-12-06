@@ -9,29 +9,16 @@ use crate::audio::{
     self,
     stems::{MixError, Processing},
 };
-use crate::chart::{self, Slot};
+use crate::chart::{self, Chart, TimingGrid};
+pub use crate::domain::Kind;
+use crate::domain::{TabTrack, has_chartable_tuning};
 use crate::feedpak::{
     self,
     CompressionMethod::{Deflated, Stored},
     Entry,
 };
-use crate::score::{self, Score, Track};
+use crate::score::{Score, Track};
 use crate::songsterr;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Bass,
-    Guitar,
-}
-
-impl Kind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Kind::Bass => "bass",
-            Kind::Guitar => "guitar",
-        }
-    }
-}
 
 /// A guitar or bass part of the tab.
 #[derive(Clone, Debug)]
@@ -47,7 +34,10 @@ pub struct Part {
     pub notes: usize,
     /// How busy the part is in each played measure, 0 to 1.
     pub density: Vec<f32>,
-    track: Value,
+    tab: TabTrack,
+    timing: TimingGrid,
+    /// The chart at the tab's own tempo.
+    chart: Chart,
 }
 
 /// A YouTube video Songsterr has synced to the tab: one time per played measure.
@@ -77,14 +67,13 @@ pub struct Song {
     synth: Option<String>,
     score_id: Option<String>,
     sync: Vec<f64>,
-    order: Vec<usize>,
-    slots: Vec<Slot>,
+    timing: TimingGrid,
 }
 
 impl Song {
     /// How long the song runs, and whether that is the recording's time (else it is the tab's own tempo).
     pub fn length(&self) -> (f64, bool) {
-        let nominal: Vec<f64> = self.slots.iter().map(|s| s.seconds).collect();
+        let nominal = self.timing.nominal();
         match candidates(self, None)
             .first()
             .filter(|v| v.points.len() >= 2)
@@ -121,18 +110,18 @@ impl Song {
     }
 }
 
-fn is_fretted(track: &Value) -> bool {
-    let strings = track["tuning"].as_array().map(Vec::len).unwrap_or(0);
-    score::has_fretted_instrument(track) && (4..=8).contains(&strings)
+/// The kind of a listed track tabpak can chart.
+fn fretted(track: &Value) -> Option<Kind> {
+    Kind::of_track(track).filter(|_| has_chartable_tuning(track))
 }
 
-fn fretted_tracks(meta: &Value) -> impl Iterator<Item = usize> + '_ {
+fn fretted_tracks(meta: &Value) -> impl Iterator<Item = (usize, Kind)> + '_ {
     meta["tracks"]
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
-        .filter_map(|(index, track)| is_fretted(track).then_some(index))
+        .filter_map(|(index, track)| Some((index, fretted(track)?)))
 }
 
 /// Display names: two parts with one name are told apart by their instrument, else by a number.
@@ -200,7 +189,7 @@ pub(crate) fn load_song_with(
         let videos = scope.spawn(|| songsterr::videos_with(&meta, get));
         let handles: Vec<_> = fretted
             .iter()
-            .map(|&i| {
+            .map(|&(i, _)| {
                 scope.spawn({
                     let meta = &meta;
                     move || songsterr::track_with(meta, i, get)
@@ -232,11 +221,22 @@ pub(crate) fn load_score(path: &Path) -> Result<Song, String> {
 
 /// Assemble a song from its metadata, fretted tracks in metadata order, and synced videos.
 pub fn song_from(meta: &Value, tracks: Vec<Value>, videos: Vec<Value>) -> Result<Song, String> {
-    let fretted: Vec<_> = fretted_tracks(meta).collect();
+    let fretted: Vec<(usize, Kind)> = fretted_tracks(meta).collect();
     if tracks.len() != fretted.len() {
         return Err("Some guitar or bass parts of this tab are missing.".into());
     }
-    let names = part_names(meta, &fretted);
+    let ids: Vec<usize> = fretted.iter().map(|(id, _)| *id).collect();
+    let names = part_names(meta, &ids);
+    let tracks = fretted
+        .into_iter()
+        .zip(names)
+        .zip(tracks)
+        .map(|(((id, kind), name), data)| {
+            let tab = TabTrack::new(kind, data)
+                .map_err(|error| format!("Track {id} of this tab {error}"))?;
+            Ok(Track { id, name, tab })
+        })
+        .collect::<Result<_, String>>()?;
     let score = Score {
         id: meta["songId"].to_string(),
         title: meta["title"].as_str().unwrap_or("Untitled").to_string(),
@@ -248,12 +248,7 @@ pub fn song_from(meta: &Value, tracks: Vec<Value>, videos: Vec<Value>) -> Result
             .as_str()
             .unwrap_or("Songsterr")
             .to_string(),
-        tracks: fretted
-            .into_iter()
-            .zip(names)
-            .zip(tracks)
-            .map(|((id, name), data)| Track { id, name, data })
-            .collect(),
+        tracks,
         sync: None,
     };
     song_from_document(score, Some(meta), videos)
@@ -269,7 +264,7 @@ fn song_from_document(
     } else {
         "This tab has no guitar or bass part to convert."
     })?;
-    let order = chart::unroll(&first.data);
+    let order = chart::play_order(&first.tab);
     if let Some(points) = &score.sync
         && points.len() != order.len()
     {
@@ -279,36 +274,37 @@ fn song_from_document(
             order.len()
         ));
     }
-    let slots = chart::walk(&first.data, &order)?;
-    let nominal: Vec<f64> = slots.iter().map(|s| s.seconds).collect();
-    let (starts, _) = chart::slot_times(&nominal, &[]);
+    let timing = TimingGrid::new(&first.tab, order)?;
+    let (starts, _) = chart::slot_times(&timing.nominal(), &[]);
 
     let mut parts = Vec::new();
     for Track {
         id: index,
         name,
-        data: track,
+        tab,
     } in score.tracks
     {
-        let bass = songsterr::is_bass_program(track["instrumentId"].as_i64().unwrap_or(-1));
-        let own_order = chart::unroll(&track);
-        if own_order.len() != order.len() {
+        let own_order = chart::play_order(&tab);
+        if own_order.len() != timing.order.len() {
             continue; // a part whose measures don't line up with the song's can't be placed in time
         }
-        let (_, notes) = chart::build_chart(&track, &starts, &name)?;
-        if notes == 0 {
+        let own_timing = TimingGrid::new(&tab, own_order)?;
+        let chart = Chart::build(&tab, &own_timing, &starts, &name)?;
+        if chart.count() == 0 {
             continue;
         }
         parts.push(Part {
             index,
             name,
-            kind: if bass { Kind::Bass } else { Kind::Guitar },
-            tuning_name: chart::tuning_name(&chart::tuning_offsets(&track), bass),
-            strings: track["strings"].as_u64().unwrap_or(6) as usize,
-            capo: track["capo"].as_i64().unwrap_or(0),
-            notes,
-            density: chart::density(&track, &own_order),
-            track,
+            kind: tab.kind,
+            tuning_name: chart::tuning_name(&chart.tuning, tab.kind),
+            strings: tab.strings(),
+            capo: tab.capo,
+            notes: chart.count(),
+            density: chart::density(&tab, &own_timing.order),
+            tab,
+            timing: own_timing,
+            chart,
         });
     }
     if parts.is_empty() {
@@ -354,7 +350,7 @@ fn song_from_document(
         transcriber: score.transcriber,
         parts,
         videos,
-        measures: order.len(),
+        measures: timing.order.len(),
         seconds: *starts.last().unwrap_or(&0.0),
         sounding: (0..listed.len())
             .filter(|&i| !listed[i]["isEmpty"].as_bool().unwrap_or(false))
@@ -362,8 +358,7 @@ fn song_from_document(
         synth: synth.map(str::to_string),
         score_id: meta.is_none().then_some(score.id),
         sync: score.sync.unwrap_or_default(),
-        order,
-        slots,
+        timing,
     })
 }
 
@@ -561,7 +556,7 @@ fn convert_with_processing(
     if picked.is_empty() {
         return Err("Pick at least one part.".into());
     }
-    let nominal: Vec<f64> = song.slots.iter().map(|s| s.seconds).collect();
+    let nominal = song.timing.nominal();
     let mut notes = Vec::new();
     let scratch =
         tempfile::tempdir().map_err(|e| format!("Couldn't make a working folder ({e})."))?;
@@ -646,6 +641,7 @@ fn convert_with_processing(
 
     // 3. the pack
     report(Step::Pack, 0.0);
+    let (nominal_starts, _) = chart::slot_times(&nominal, &[]);
     let guitar_ids = ["lead".to_string(), "rhythm".to_string()]
         .into_iter()
         .chain((3..).map(|k| format!("guitar{k}")));
@@ -662,25 +658,31 @@ fn convert_with_processing(
             guitar_ids.next()
         }
         .unwrap_or_default();
-        let (chart, count) = chart::build_chart(&part.track, &starts, &part.name)?;
+        let rebuilt;
+        let chart = if starts == nominal_starts {
+            &part.chart
+        } else {
+            rebuilt = Chart::build(&part.tab, &part.timing, &starts, &part.name)?;
+            &rebuilt
+        };
         let path = format!("arrangements/{id}.json");
-        entries.push(json!({"id": id, "name": part.name, "type": part.kind.label(), "file": path, "tuning": chart["tuning"], "capo": chart["capo"]}));
-        files.push(Entry::bytes(path, Deflated, json_bytes(&chart)));
-        done_parts.push((part.name.clone(), count));
-        let mut times: Vec<f64> = ["notes", "chords"]
-            .iter()
-            .flat_map(|k| chart[*k].as_array().into_iter().flatten())
-            .filter_map(|n| n["t"].as_f64())
-            .collect();
-        times.sort_by(f64::total_cmp);
-        part_stems.push((part.index, id, part.name.clone(), part.kind, times));
+        entries.push(json!({"id": id, "name": part.name, "type": part.kind.label(), "file": path, "tuning": chart.tuning, "capo": chart.capo}));
+        files.push(Entry::bytes(path, Deflated, json_bytes(&chart.to_json())));
+        done_parts.push((part.name.clone(), chart.count()));
+        part_stems.push((
+            part.index,
+            id,
+            part.name.clone(),
+            part.kind,
+            chart.event_times(),
+        ));
     }
-    let tracks: Vec<&Value> = song.parts.iter().map(|p| &p.track).collect();
-    let sections = chart::section_marks(&tracks, &song.order, &starts);
+    let tracks: Vec<&TabTrack> = song.parts.iter().map(|p| &p.tab).collect();
+    let sections = chart::section_marks(&tracks, &song.timing.order, &starts);
     files.push(Entry::bytes(
         "song_timeline.json",
         Deflated,
-        json_bytes(&chart::timeline(&song.slots, &starts, sections)),
+        json_bytes(&chart::timeline(&song.timing.slots, &starts, sections)),
     ));
 
     // stems: the recording alone, or each picked part, the rest of the band, and the whole mix
@@ -1383,13 +1385,17 @@ mod tests {
     #[test]
     fn only_sounding_guitars_and_basses_are_parts() {
         let guitar = json!({"instrumentId": 30, "tuning": [64, 59, 55, 50, 45, 40]});
-        assert!(is_fretted(&guitar));
-        assert!(!is_fretted(&json!({"instrumentId": 1024, "tuning": []})));
-        assert!(!is_fretted(
-            &json!({"instrumentId": 30, "tuning": [64, 59, 55, 50, 45, 40], "isEmpty": true})
-        ));
-        assert!(!is_fretted(
-            &json!({"instrumentId": 16, "tuning": [64, 59, 55, 50]})
-        ));
+        assert_eq!(fretted(&guitar), Some(Kind::Guitar));
+        assert_eq!(fretted(&json!({"instrumentId": 1024, "tuning": []})), None);
+        assert_eq!(
+            fretted(
+                &json!({"instrumentId": 30, "tuning": [64, 59, 55, 50, 45, 40], "isEmpty": true})
+            ),
+            None
+        );
+        assert_eq!(
+            fretted(&json!({"instrumentId": 16, "tuning": [64, 59, 55, 50]})),
+            None
+        );
     }
 }

@@ -5,8 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::chart;
-use crate::songsterr;
+use crate::domain::{Kind, TabTrack};
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -22,14 +21,7 @@ pub(crate) struct Score {
 pub(crate) struct Track {
     pub id: usize,
     pub name: String,
-    pub data: Value,
-}
-
-pub(crate) fn has_fretted_instrument(track: &Value) -> bool {
-    let program = track["instrumentId"].as_i64().unwrap_or(-1);
-    !track["isVocalTrack"].as_bool().unwrap_or(false)
-        && !track["isEmpty"].as_bool().unwrap_or(false)
-        && (songsterr::is_bass_program(program) || songsterr::is_guitar_program(program))
+    pub tab: TabTrack,
 }
 
 fn required_text(value: &Value, key: &str) -> Result<String, String> {
@@ -90,33 +82,15 @@ impl Score {
                 return Err(format!("Track id {id} appears more than once."));
             }
             let name = required_text(track, "name")?;
-            let mut data = track["data"].take();
+            let data = track["data"].take();
             if !data.is_object() {
                 return Err(format!("Track {id} needs a data object."));
             }
-            if !has_fretted_instrument(&data) {
+            let Some(kind) = Kind::of_track(&data) else {
                 continue;
-            }
-            let tuning = data["tuning"].as_array().filter(|tuning| {
-                tuning
-                    .iter()
-                    .all(|note| note.as_u64().is_some_and(|n| n <= 127))
-            });
-            let strings = tuning
-                .map(Vec::len)
-                .filter(|count| (4..=8).contains(count))
-                .ok_or_else(|| format!("Track {id} needs a tuning for 4 to 8 strings."))?;
-            if let Some(declared) = data.get("strings")
-                && declared.as_u64() != Some(strings as u64)
-            {
-                return Err(format!(
-                    "Track {id} has a string count that doesn't match its tuning."
-                ));
-            }
-            data["strings"] = Value::from(strings);
-            chart::validate_score_numbers(&mut data)
-                .map_err(|error| format!("Track {id} {error}"))?;
-            fretted.push(Track { id, name, data });
+            };
+            let tab = TabTrack::new(kind, data).map_err(|error| format!("Track {id} {error}"))?;
+            fretted.push(Track { id, name, tab });
         }
         let sync = value
             .get("sync")
