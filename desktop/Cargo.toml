@@ -27,4 +27,4 @@ arboard = { version = "3", default-features = false }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 
 [dev-dependencies]
-egui_kittest = { version = "0.36", features = ["wgpu", "snapshot"] }
+egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }

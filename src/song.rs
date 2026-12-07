@@ -153,6 +153,47 @@ impl Song {
             of_kind
         }
     }
+
+    /// The stems a pack of Songsterr's sound gets for the parts `picked`: each part on its own, the rest of the
+    /// band while a sounding track is left out, and the full mix.
+    pub fn stem_plan(&self, picked: &[usize]) -> Vec<PlannedStem<'_>> {
+        let SongOrigin::Songsterr { sounding, .. } = &self.origin else {
+            return Vec::new();
+        };
+        let mut plan: Vec<PlannedStem> = self
+            .parts
+            .iter()
+            .filter(|p| picked.contains(&p.index))
+            .map(PlannedStem::Part)
+            .collect();
+        if sounding.iter().any(|t| !picked.contains(t)) {
+            plan.push(PlannedStem::Backing);
+        }
+        plan.push(PlannedStem::Full);
+        plan
+    }
+
+    /// How many sync points the recording a pack would fetch has, when there is one.
+    pub fn sync_summary(&self) -> Option<usize> {
+        self.primary_videos().first().map(|v| v.points.len())
+    }
+}
+
+/// One stem of a pack of Songsterr's sound, before it is made.
+#[derive(Clone, Copy, Debug)]
+pub enum PlannedStem<'a> {
+    Part(&'a Part),
+    /// The sounding tracks not picked.
+    Backing,
+    /// Every sounding track.
+    Full,
+}
+
+impl PlannedStem<'_> {
+    /// The backing stem's name in quickRS's mixer.
+    pub const BACKING_NAME: &'static str = "Rest of the band";
+    /// The full mix's name in quickRS's mixer.
+    pub const FULL_NAME: &'static str = "Full mix";
 }
 
 /// What a player typed to name a song: a Songsterr link or song number, or a score file.
@@ -519,5 +560,42 @@ mod tests {
                 .to_string(),
             "That isn't a Songsterr link or song number."
         );
+    }
+
+    #[test]
+    fn the_backing_track_is_planned_only_while_a_sounding_track_is_left_out() {
+        let fixture = fixture();
+        let tracks = fixture["tracks"].as_array().unwrap().clone();
+        let plan = |meta: &Value, picked: &[usize]| -> Vec<String> {
+            let song = song_from(meta, tracks.clone(), Vec::new()).unwrap();
+            song.stem_plan(picked)
+                .into_iter()
+                .map(|stem| match stem {
+                    PlannedStem::Part(part) => part.name.clone(),
+                    PlannedStem::Backing => "backing".into(),
+                    PlannedStem::Full => "full".into(),
+                })
+                .collect()
+        };
+        let band = &fixture["meta"];
+        assert_eq!(plan(band, &[0, 1]), ["Part 1", "Part 2", "backing", "full"]);
+        let mut duo = band.clone();
+        duo["tracks"].as_array_mut().unwrap().truncate(2);
+        assert_eq!(plan(&duo, &[0, 1]), ["Part 1", "Part 2", "full"]);
+        assert_eq!(plan(&duo, &[1]), ["Part 2", "backing", "full"]);
+    }
+
+    #[test]
+    fn the_sync_summary_counts_the_main_video() {
+        let fixture = fixture();
+        let tracks = fixture["tracks"].as_array().unwrap().clone();
+        let videos = vec![
+            json!({"videoId": "abcXYZ01234", "feature": "alternative", "points": [0.0, 1.0, 2.0]}),
+            json!({"videoId": "abcXYZ01235", "points": [0.0]}),
+        ];
+        let song = song_from(&fixture["meta"], tracks.clone(), videos).unwrap();
+        assert_eq!(song.sync_summary(), Some(1));
+        let bare = song_from(&fixture["meta"], tracks, Vec::new()).unwrap();
+        assert_eq!(bare.sync_summary(), None);
     }
 }

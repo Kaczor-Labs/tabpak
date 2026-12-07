@@ -20,7 +20,7 @@ use crate::feedpak::{
     Entry, Manifest, Provenance, Stem,
 };
 use crate::http::Transport;
-use crate::song::{Part, Song, SongOrigin};
+use crate::song::{Part, PlannedStem, Song, SongOrigin};
 use crate::songsterr;
 
 /// Where the song's audio comes from.
@@ -463,9 +463,9 @@ pub fn convert(
             add_stem(id, &shown, true, audio.ogg);
         }
         if let Some(backing) = mix.backing {
-            add_stem("backing", "Rest of the band", true, backing);
+            add_stem("backing", PlannedStem::BACKING_NAME, true, backing);
         }
-        add_stem("full", "Full mix", false, mix.full);
+        add_stem("full", PlannedStem::FULL_NAME, false, mix.full);
         mix.seconds
     };
 
