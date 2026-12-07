@@ -31,6 +31,7 @@ You need:
 - Rust 1.98 or newer ([rustup.rs](https://rustup.rs)).
 - [quickRS](https://github.com/arpan2711/quickRS-player), to play the songs.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) on your `PATH`, only for the Recording sound (`brew install yt-dlp`). Songsterr sound and My file work without it.
+- [ffmpeg](https://ffmpeg.org) on your `PATH`, only for an audio file Tabpak's own decoders cannot read (`brew install ffmpeg`).
 
 Run the window from a checkout:
 
@@ -62,6 +63,8 @@ tabpak info https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s455
 tabpak convert https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s455118 --only bass --audio songsterr
 ```
 
+`tabpak info` and `tabpak convert` also take the song's number, the first column `tabpak search` prints, in place of a link.
+
 To convert a local score without the network, run `tabpak convert <score.json> --audio <file>`.
 
 Songsterr stem processing uses up to four workers. Set `TABPAK_STEM_WORKERS=1` to process stems with one worker.
@@ -70,9 +73,9 @@ Songsterr stem processing uses up to four workers. Set `TABPAK_STEM_WORKERS=1` t
 
 | Flag | Meaning |
 | --- | --- |
-| `--only bass\|guitar\|all` | Convert these parts. The last `--only` wins. Without it: the kind the link names, else all. |
-| `--audio recording\|songsterr\|<file>` | Where the sound comes from. Without it: `recording`. |
-| `--video <YouTube id>` | Take the recording and its sync from this video. |
+| `--only bass\|guitar\|all` | Convert these parts. The last `--only` wins. Without it: the bass parts for a link to a bass tab, else all. A tab with no part of the kind asked for converts all its parts. |
+| `--audio recording\|songsterr\|<file>` | Where the sound comes from; any other value is the path of your own audio file. Without it: `recording`. |
+| `--video <YouTube id>` | Take the recording and its sync from this video. `--video` and `--audio` both pick the sound: the later one wins. |
 | `--out <folder>` | Where the file goes. Without it: `~/quickRS-songs`. |
 | `--offset <seconds>` | Move every note by a finite number of seconds. Negative values move notes earlier. |
 
@@ -93,27 +96,31 @@ Songsterr stem processing uses up to four workers. Set `TABPAK_STEM_WORKERS=1` t
 | `src/host.rs`, `src/quickrs.rs` | The computer: folders, helper programs and opening files; quickRS's settings, song folders and theme. |
 | `src/cli.rs`, `src/main.rs` | The terminal commands and the `tabpak` program that runs them. |
 | `desktop/` | The window, as the package `tabpak-desktop`, so `tabpak` builds without it. |
-| `desktop/src/ui/` | The window: its state in `mod.rs`, drawing in `stage.rs` and `sidebar.rs`, background work in `worker.rs`, settings in `prefs.rs`. |
+| `desktop/src/ui/` | The window: its state in `mod.rs`, drawing in `stage.rs` and `sidebar.rs` with the pieces they share in `drawing.rs`, background work in `worker.rs`, settings in `prefs.rs`. |
 | `desktop/examples/shots.rs` | Draws every state of the window to PNG files without opening a window. |
 | `desktop/tests/window.rs` | Draws the window's offline states headless. |
 | `harness/` | Opens converted packs with quickRS's own player code and checks their stems and times; see `harness/README.md`. |
 | `tests/fixtures/` | The made-up tab, stems, cover and audio files the tests share, and `generate.py`, which makes them. |
+| `tests/offline.rs` | Runs the terminal commands and local score conversions without the network. |
 | `tests/deps.rs` | Holds `tabpak` free of the crates only the window needs. |
 | `tests/golden.rs`, `tests/golden/timing.jsonl` | Made-up tabs with the times Songsterr's player gives them, and the test that holds the converter to them. |
 | `AGENTS.md` | Rules for people and coding agents who change the code. |
+| `.github/workflows/ci.yml` | The checks every pull request runs: format, Clippy, the tests and a secret scan. |
 | `scripts/bundle-mac.sh` | Builds `Tabpak.app`. |
 | `assets/icon.png` | The app icon. |
+| `docs/` | The pictures in this README. |
 
 ## Develop and test
 
 ```sh
 cargo nextest run --workspace   # every test: the converter's, the headless window's and the pack harness's; settings in .config/nextest.toml
 cargo nextest run               # only the converter's tests
-cargo clippy --workspace --all-targets
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run -p tabpak-desktop --example shots -- shots ~/quickRS-songs   # every window state as a PNG in shots/ (needs the network)
 ```
 
-The pack harness needs `ffmpeg` on the PATH and, on Linux, ALSA's development files (`libasound2-dev` on Debian and Ubuntu), which quickRS's audio crate builds against.
+The test commands need [cargo-nextest](https://nexte.st) (`cargo install cargo-nextest --locked`). The pack harness needs `ffmpeg` on the PATH and, on Linux, ALSA's development files (`libasound2-dev` on Debian and Ubuntu), which quickRS's audio crate builds against.
 
 To check converted songs with quickRS's own checker on a Mac:
 
