@@ -439,16 +439,8 @@ mod tests {
 
     #[test]
     fn a_conversion_left_behind_does_not_answer_for_the_next_one() {
-        let songs_dir =
-            std::env::temp_dir().join(format!("tabpak-test-{}-no-songs", std::process::id()));
         let ctx = egui::Context::default();
-        let mut app = App::new(
-            &ctx,
-            Prefs {
-                songs_dir,
-                sound: SoundChoice::Songsterr,
-            },
-        );
+        let mut app = App::new(&ctx, Prefs::default());
         app.show_song(song(), None, None);
         let first = app.begin_job().unwrap();
         app.show_song(song(), None, None); // another song loads while the first still converts

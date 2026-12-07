@@ -1,19 +1,18 @@
-[workspace]
-
+# Opens converted packs with quickRS's own player code and checks their sound and times.
 [package]
 name = "tabpak-harness"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]
-qrs-audio = { git = "https://github.com/arpan2711/quickRS-player", tag = "v0.5.6" }
-qrs-formats = { git = "https://github.com/arpan2711/quickRS-player", tag = "v0.5.6" }
+qrs-audio.workspace = true
+qrs-formats.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json.workspace = true
+tabpak = { path = ".." }
 
 [dev-dependencies]
 sha2 = "0.10"
-tabpak = { path = ".." }
 tempfile = "3"
-toml_edit = "0.25"

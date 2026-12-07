@@ -1,8 +1,8 @@
 # Public checks for every pull request and every push to main.
 #
 # This runs only what needs nothing private: formatting, Clippy, the tests
-# (with the golden timing tests in tests/golden/timing.jsonl and the headless
-# window test) and a secret scan. The check against Songsterr's own player on
+# (with the golden timing tests in tests/golden/timing.jsonl, the headless
+# window test and the pack harness) and a secret scan. The check against Songsterr's own player on
 # real songs needs the maintainers' private test kit, so it stays a local
 # check outside this workflow (see AGENTS.md).
 
@@ -42,10 +42,11 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
 
       # The headless window test draws with wgpu: Mesa's software Vulkan driver gives it an adapter.
-      - name: Install the software Vulkan driver
+      # The pack harness builds quickRS's audio crate against ALSA's headers, and its fallback test runs ffmpeg.
+      - name: Install the system packages the tests need
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libasound2-dev ffmpeg
 
       # Pushes to main write the cache; pull requests only read it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

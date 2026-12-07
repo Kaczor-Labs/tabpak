@@ -12,7 +12,7 @@ tabpak = { path = ".." }
 eframe = { version = "0.36.2", features = ["wgpu"] }
 egui = "0.36.2"
 # quickRS's own look: its themes, fonts, keys, wells and icons.
-qrs-ui = { git = "https://github.com/arpan2711/quickRS-player", tag = "v0.5.6" }
+qrs-ui.workspace = true
 # Desktop plumbing shared with Spotifast and ZapFast: per-user folders, files replaced in one step, Metal first.
 fastframe-dirs.workspace = true
 fastframe-file.workspace = true

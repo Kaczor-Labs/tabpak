@@ -82,15 +82,22 @@ Songsterr stem processing uses up to four workers. Set `TABPAK_STEM_WORKERS=1` t
 | --- | --- |
 | `src/songsterr.rs` | Songsterr's pages and files: search, a song's parts, tab data, synced videos. |
 | `src/score.rs` | Reads and checks local score files. |
-| `src/chart.rs` | Tab to chart: repeats unrolled, notes and techniques, note times from the tab's tempo as Songsterr's player counts them, measure times from the sync points. |
-| `src/audio.rs` | Sound in and out: yt-dlp download, decoding (AAC, Opus, MP3, FLAC, WAV, Ogg), mixing, Ogg Vorbis encoding, covers. |
+| `src/song.rs` | A song to convert: its parts, timing and videos, where its tab comes from, and the stems a pack of Songsterr's sound gets. |
+| `src/domain.rs` | What tabpak knows about a song with no I/O: instruments and tunings, and checked inputs such as video IDs and offsets. |
+| `src/chart/` | Tab to chart: repeats unrolled, notes and techniques, note times from the tab's tempo as Songsterr's player counts them, measure times from the sync points. |
+| `src/audio.rs`, `src/audio/` | Sound in and out: yt-dlp download, decoding (AAC, Opus, MP3, FLAC, WAV, Ogg), Ogg Vorbis encoding, and Songsterr's stems mixed on a few worker threads. |
+| `src/cover.rs` | The cover: a synced video's thumbnail, cut to a square. |
 | `src/feedpak.rs` | The feedpak file: manifest, zip, and reading back the songs already made. |
-| `src/convert.rs` | One conversion from start to end, the check of notes against Songsterr's sound, and quickRS's song folders. |
+| `src/convert.rs` | One conversion from start to end, and the check of notes against Songsterr's sound. |
+| `src/http.rs`, `src/error.rs` | Fetching over HTTPS, and errors that say what failed and what to do next. |
+| `src/host.rs`, `src/quickrs.rs` | The computer: folders, helper programs and opening files; quickRS's settings, song folders and theme. |
 | `src/cli.rs`, `src/main.rs` | The terminal commands and the `tabpak` program that runs them. |
 | `desktop/` | The window, as the package `tabpak-desktop`, so `tabpak` builds without it. |
-| `desktop/src/ui.rs` | The window. |
+| `desktop/src/ui/` | The window: its state in `mod.rs`, drawing in `stage.rs` and `sidebar.rs`, background work in `worker.rs`, settings in `prefs.rs`. |
 | `desktop/examples/shots.rs` | Draws every state of the window to PNG files without opening a window. |
 | `desktop/tests/window.rs` | Draws the window's offline states headless. |
+| `harness/` | Opens converted packs with quickRS's own player code and checks their stems and times; see `harness/README.md`. |
+| `tests/fixtures/` | The made-up tab, stems, cover and audio files the tests share, and `generate.py`, which makes them. |
 | `tests/deps.rs` | Holds `tabpak` free of the crates only the window needs. |
 | `tests/golden.rs`, `tests/golden/timing.jsonl` | Made-up tabs with the times Songsterr's player gives them, and the test that holds the converter to them. |
 | `AGENTS.md` | Rules for people and coding agents who change the code. |
@@ -100,11 +107,13 @@ Songsterr stem processing uses up to four workers. Set `TABPAK_STEM_WORKERS=1` t
 ## Develop and test
 
 ```sh
-cargo nextest run --workspace   # unit tests and the headless window test; settings in .config/nextest.toml
-cargo nextest run               # the same without the window
+cargo nextest run --workspace   # every test: the converter's, the headless window's and the pack harness's; settings in .config/nextest.toml
+cargo nextest run               # only the converter's tests
 cargo clippy --workspace --all-targets
 cargo run -p tabpak-desktop --example shots -- shots ~/quickRS-songs   # every window state as a PNG in shots/ (needs the network)
 ```
+
+The pack harness needs `ffmpeg` on the PATH and, on Linux, ALSA's development files (`libasound2-dev` on Debian and Ubuntu), which quickRS's audio crate builds against.
 
 To check converted songs with quickRS's own checker on a Mac:
 
