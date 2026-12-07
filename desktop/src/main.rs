@@ -48,11 +48,5 @@ fn main() {
         }
         return;
     }
-    match tabpak::cli::run(&args) {
-        Ok(text) => println!("{text}"),
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    }
+    tabpak::cli::main(&args);
 }

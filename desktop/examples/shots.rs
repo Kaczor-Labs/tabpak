@@ -5,8 +5,10 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use tabpak::convert::{self, Done, Kind, Step};
-use tabpak::{audio, feedpak, songsterr};
+use tabpak::convert::{Done, Step};
+use tabpak::domain::Kind;
+use tabpak::http::Http;
+use tabpak::{cover, feedpak, song, songsterr};
 use tabpak_desktop::ui::{App, Prefs, SIZE};
 
 fn shoot(out: &Path, name: &str, app: &mut App) {
@@ -62,8 +64,8 @@ fn main() {
     let mut app = App::new(Prefs::default());
     app.show_saved(saved);
     let load = |id: u64| {
-        let song = convert::load_song(id).expect("the song loads");
-        let cover = song.videos.iter().take(3).find_map(|v| audio::cover(&v.id));
+        let song = song::load_song(id, &Http).expect("the song loads");
+        let cover = cover::fetch(song.videos().iter().map(|v| &v.id), &Http);
         (song, cover)
     };
     let link = "https://www.songsterr.com/a/wsa/popek-bollywodzka-produkcja-pakistanskie-disco-bass-tab-s403656";
@@ -76,7 +78,9 @@ fn main() {
         "1-empty" => app.show_saved(Vec::new()),
         "2-search" => {
             app.set_query("master of puppets");
-            app.show_hits(songsterr::search("master of puppets").expect("the search answers"));
+            app.show_hits(
+                songsterr::search("master of puppets", &Http).expect("the search answers"),
+            );
         }
         "3-song" => popek(&mut app),
         "4-converting" => {
@@ -96,9 +100,9 @@ fn main() {
                 audio: "Songsterr sound".into(),
                 points: 0,
                 measures: 129,
-                notes: Vec::new(),
                 in_step: Some((3, 3)),
-                out_of_step: false,
+                out_of_step: Vec::new(),
+                notes: Vec::new(),
             });
         }
         "6-many-parts" => {

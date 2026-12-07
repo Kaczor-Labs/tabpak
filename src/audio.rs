@@ -2,11 +2,11 @@
 //! packed as Ogg Vorbis (the format every feedpak reader plays).
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 use symphonia::core::codecs::audio::{
@@ -19,7 +19,8 @@ use symphonia::core::formats::{
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
-use crate::songsterr::http_get;
+use crate::domain::VideoId;
+use crate::host;
 
 pub(crate) mod stems;
 
@@ -38,37 +39,6 @@ impl Pcm {
     }
 }
 
-/// Folders a Mac app started from Finder doesn't have on its PATH.
-const EXTRA_DIRS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
-
-fn search_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(Path::new(&home).join(".local/bin"));
-    }
-    dirs.extend(EXTRA_DIRS.iter().map(PathBuf::from));
-    dirs
-}
-
-pub fn find_tool(name: &str) -> Option<PathBuf> {
-    search_dirs()
-        .into_iter()
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-}
-
-fn tool(name: &str) -> Result<Command, String> {
-    let path = find_tool(name)
-        .ok_or_else(|| format!("{name} isn't installed. In Terminal: brew install {name}"))?;
-    let mut cmd = Command::new(path);
-    if let Ok(joined) = std::env::join_paths(search_dirs()) {
-        cmd.env("PATH", joined); // yt-dlp looks for its own helpers there
-    }
-    Ok(cmd)
-}
-
 fn last_line(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let line = text
@@ -80,27 +50,22 @@ fn last_line(stderr: &[u8]) -> String {
     line.split(". ").next().unwrap_or(line).to_string()
 }
 
-/// A YouTube video ID is 11 letters, digits, `_` or `-`; anything else must not reach yt-dlp or a URL.
-pub fn validate_video_id(id: &str) -> Result<&str, &'static str> {
-    if id.len() == 11
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        Ok(id)
-    } else {
-        Err("That isn't a YouTube video ID. Use the 11 characters after v= in the video's link.")
-    }
+/// Why a video's audio didn't download.
+pub(crate) enum DownloadError {
+    /// A helper program isn't installed, so no other video downloads either.
+    ToolMissing(crate::error::Error),
+    Failed(String),
 }
 
 /// Download a YouTube video's audio into `dir`; `progress` gets 0 to 1.
-pub fn download(
-    video_id: &str,
+pub(crate) fn download(
+    video: &VideoId,
     dir: &Path,
     progress: &mut dyn FnMut(f32),
-) -> Result<PathBuf, String> {
-    validate_video_id(video_id)?;
-    let mut child = tool("yt-dlp")?
+) -> Result<PathBuf, DownloadError> {
+    let failed = DownloadError::Failed;
+    let mut child = host::tool("yt-dlp")
+        .map_err(DownloadError::ToolMissing)?
         .args([
             "--no-warnings",
             "--no-playlist",
@@ -109,12 +74,12 @@ pub fn download(
             "--newline",
         ])
         .args(["-f", "bestaudio[ext=m4a]/bestaudio", "-o"])
-        .arg(dir.join(format!("{video_id}.%(ext)s")))
-        .arg(format!("https://www.youtube.com/watch?v={video_id}"))
+        .arg(dir.join(format!("{video}.%(ext)s")))
+        .arg(format!("https://www.youtube.com/watch?v={video}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("yt-dlp didn't start: {e}"))?;
+        .map_err(|e| failed(format!("yt-dlp didn't start: {e}")))?;
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(percent) = line
@@ -127,16 +92,18 @@ pub fn download(
             }
         }
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| failed(e.to_string()))?;
     if !out.status.success() {
-        return Err(last_line(&out.stderr));
+        return Err(failed(last_line(&out.stderr)));
     }
     std::fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| failed(e.to_string()))?
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .find(|p| p.file_stem().is_some_and(|s| s == video_id))
-        .ok_or_else(|| "yt-dlp finished without a file".to_string())
+        .find(|p| p.file_stem().is_some_and(|s| s == video.as_str()))
+        .ok_or_else(|| failed("yt-dlp finished without a file".to_string()))
 }
 
 /// The built-in decoders plus Opus, which Songsterr's own sound comes in.
@@ -474,7 +441,7 @@ fn fallback_wav(
     scratch: &Path,
     first: &str,
 ) -> Result<tempfile::NamedTempFile, String> {
-    let Ok(mut ffmpeg) = tool("ffmpeg") else {
+    let Ok(mut ffmpeg) = host::tool("ffmpeg") else {
         return Err(format!("couldn't read the audio ({first})"));
     };
     let wav = tempfile::Builder::new()
@@ -745,88 +712,9 @@ pub(crate) fn prepare_for_pack(path: &Path, scratch: &Path) -> Result<PackAudio,
     Ok(PackAudio { file, seconds })
 }
 
-/// The video's thumbnail cut to a square JPEG; a song without a cover is fine.
-pub fn cover(video_id: &str) -> Option<Vec<u8>> {
-    cover_with(video_id, &http_get)
-}
-
-pub(crate) fn cover_with(
-    video_id: &str,
-    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
-) -> Option<Vec<u8>> {
-    validate_video_id(video_id).ok()?;
-    let raw = get(&format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")).ok()?;
-    square_jpeg(&raw, 600)
-}
-
-pub fn square_jpeg(raw: &[u8], side: u32) -> Option<Vec<u8>> {
-    let img = image::load_from_memory(raw).ok()?;
-    let edge = img.width().min(img.height());
-    let cut = img.crop_imm(
-        (img.width() - edge) / 2,
-        (img.height() - edge) / 2,
-        edge,
-        edge,
-    );
-    let sized = cut
-        .resize_exact(side, side, image::imageops::FilterType::Lanczos3)
-        .to_rgb8();
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88)
-        .encode_image(&sized)
-        .ok()?;
-    Some(out)
-}
-
-/// Read a whole file that must fit in memory (a cover picture, a downloaded tab).
-pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    let mut data = Vec::new();
-    File::open(path)
-        .and_then(|mut f| f.read_to_end(&mut data))
-        .map_err(|e| e.to_string())?;
-    Ok(data)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn video_id_is_eleven_url_safe_ascii_characters() {
-        for id in ["abcXYZ01234", "-_-_-_-_-_-", "a1B2c3D4e5F"] {
-            assert_eq!(validate_video_id(id), Ok(id));
-        }
-        for id in [
-            "",
-            "abcXYZ0123",
-            "abcXYZ012345",
-            "abc/XYZ0123",
-            "../../../..",
-            "..abcXYZ012",
-            "%(ext)s0123",
-            "abc%2FXYZ01",
-            "abc&XYZ0123",
-            "abc?XYZ0123",
-            "abc XYZ0123",
-            "abcXYZ0123\n",
-            "\tabcXYZ0123",
-            "ąbcXYZ0123",
-            "ąbcXYZ01234",
-        ] {
-            assert!(validate_video_id(id).is_err(), "{id:?}");
-        }
-    }
-
-    #[test]
-    fn a_bad_video_id_reaches_neither_yt_dlp_nor_a_url() {
-        let get = |url: &str| -> Result<Vec<u8>, String> { panic!("unexpected request: {url}") };
-        assert!(cover_with("../../../..", &get).is_none());
-        assert!(
-            download("%(ext)s0123", Path::new("."), &mut |_| {})
-                .unwrap_err()
-                .contains("YouTube video ID")
-        );
-    }
 
     #[test]
     fn onset_uses_final_peak_and_exact_gap_and_lookahead_windows() {
@@ -889,17 +777,5 @@ mod tests {
             channels: vec![mono.clone(), mono],
         });
         assert_eq!((starts, last), (vec![0.5, 1.3], 1.4));
-    }
-
-    #[test]
-    fn a_square_cover_from_a_wide_thumbnail() {
-        let wide = image::RgbImage::from_pixel(48, 36, image::Rgb([200, 40, 40]));
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgb8(wide)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let jpeg = square_jpeg(&png, 32).unwrap();
-        let back = image::load_from_memory(&jpeg).unwrap();
-        assert_eq!((back.width(), back.height()), (32, 32));
     }
 }

@@ -13,9 +13,14 @@ use qrs_ui::theme::{self, ThemeName, t};
 use qrs_ui::widgets::{self, ButtonStyle, Segmented};
 use serde_json::{Value, json};
 
-use tabpak::convert::{self, Done, Kind, Request, Song, Source, Step};
+use tabpak::convert::{self, Done, Request, Source, Step};
+use tabpak::domain::{Kind, Offset, clock};
+use tabpak::error::Error;
 use tabpak::feedpak::{self, Saved};
+use tabpak::http::Http;
+use tabpak::song::{self, Song};
 use tabpak::songsterr::{self, SearchHit};
+use tabpak::{cover, host, quickrs};
 
 pub const SIZE: [f32; 2] = [1180.0, 760.0];
 pub const MIN_SIZE: [f32; 2] = [1040.0, 700.0];
@@ -34,7 +39,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Prefs {
         Prefs {
-            songs_dir: convert::default_songs_dir(),
+            songs_dir: host::default_songs_dir(),
             sound: 0,
         }
     }
@@ -74,10 +79,9 @@ impl Prefs {
 
 /// The theme quickRS is set to on this computer, so the two windows match.
 pub fn quickrs_theme() -> ThemeName {
-    convert::quickrs_config()
-        .and_then(|f| std::fs::read(f).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|c| c["theme"].as_str().map(ThemeName::parse))
+    quickrs::theme()
+        .as_deref()
+        .map(ThemeName::parse)
         .unwrap_or(ThemeName::Midnight)
 }
 
@@ -85,10 +89,10 @@ pub fn quickrs_theme() -> ThemeName {
 type SongWithCover = (Song, Option<Vec<u8>>);
 
 enum Msg {
-    Hits(u64, Result<Vec<SearchHit>, String>),
-    Song(u64, Box<Result<SongWithCover, String>>),
+    Hits(u64, Result<Vec<SearchHit>, Error>),
+    Song(u64, Box<Result<SongWithCover, Error>>),
     Step(u64, Step, f32),
-    Done(u64, Box<Result<Done, String>>),
+    Done(u64, Box<Result<Done, Error>>),
     Saved(Vec<Saved>),
 }
 
@@ -115,18 +119,13 @@ enum Job {
     Failed(String),
 }
 
-fn offset_seconds(source: &Source, offset_ms: &str) -> Result<f64, &'static str> {
-    let offset_ms = offset_ms.trim();
-    if !matches!(source, Source::File(_)) || offset_ms.is_empty() {
-        return Ok(0.0);
+const OFFSET_ERROR: &str = "--offset takes finite seconds, like -0.03";
+
+fn offset_seconds(source: &Source, offset_ms: &str) -> Result<Offset, &'static str> {
+    if !matches!(source, Source::File(_)) || offset_ms.trim().is_empty() {
+        return Ok(Offset::ZERO);
     }
-    let ambiguous_comma = offset_ms
-        .split_once(',')
-        .is_some_and(|(_, fraction)| fraction.bytes().take_while(u8::is_ascii_digit).count() == 3);
-    if ambiguous_comma {
-        return Err(tabpak::cli::OFFSET_ERROR);
-    }
-    tabpak::cli::parse_offset(&offset_ms.replacen(',', ".", 1)).map(|ms| ms / 1000.0)
+    Offset::parse_ms(offset_ms).ok_or(OFFSET_ERROR)
 }
 
 pub struct App {
@@ -156,10 +155,6 @@ pub struct App {
     rx: Receiver<Msg>,
 }
 
-fn clock(seconds: f64) -> String {
-    format!("{}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
-}
-
 fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -173,40 +168,10 @@ fn thousands(n: usize) -> String {
 }
 
 fn home_short(path: &Path) -> String {
-    match path.strip_prefix(convert::home()) {
+    match path.strip_prefix(host::home()) {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
     }
-}
-
-fn open_path(path: &Path, reveal: bool) {
-    let mut cmd = if cfg!(windows) {
-        std::process::Command::new("explorer")
-    } else if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
-        if reveal {
-            c.arg("-R");
-        }
-        c
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    let target = if reveal && !cfg!(target_os = "macos") {
-        path.parent().unwrap_or(path)
-    } else {
-        path
-    };
-    let _ = cmd.arg(target).spawn();
-}
-
-fn open_quickrs() {
-    let _ = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-            .args(["-a", "quickRS"])
-            .spawn()
-    } else {
-        std::process::Command::new("quickrs").spawn()
-    };
 }
 
 fn texture(ctx: &egui::Context, name: &str, jpeg: &[u8]) -> Option<egui::TextureHandle> {
@@ -367,7 +332,7 @@ impl App {
     pub fn new(prefs: Prefs) -> App {
         let (tx, rx) = mpsc::channel();
         App {
-            quickrs_knows: convert::quickrs_knows(&prefs.songs_dir),
+            quickrs_knows: quickrs::knows(&prefs.songs_dir),
             prefs,
             query: String::new(),
             asked: String::new(),
@@ -377,7 +342,7 @@ impl App {
             file: None,
             offset_ms: String::new(),
             parts_scroll: 0.0,
-            has_ytdlp: tabpak::audio::find_tool("yt-dlp").is_some(),
+            has_ytdlp: host::find_tool("yt-dlp").is_some(),
             logo: None,
             saved: Vec::new(),
             covers: HashMap::new(),
@@ -401,7 +366,7 @@ impl App {
     pub fn show_song(&mut self, song: Song, cover: Option<Vec<u8>>, kind: Option<Kind>) {
         let on = song.parts_of(kind);
         let picked = song.parts.iter().map(|p| on.contains(&p.index)).collect();
-        if song.videos.is_empty() && self.prefs.sound == 0 && song.has_songsterr_sound() {
+        if song.videos().is_empty() && self.prefs.sound == 0 && song.has_songsterr_sound() {
             self.prefs.sound = 1;
         }
         self.stage = Stage::Song(Box::new(Loaded {
@@ -460,12 +425,8 @@ impl App {
         self.drop_job();
         let (tx, ticket, ctx) = (self.tx.clone(), self.ticket, ctx.clone());
         std::thread::spawn(move || {
-            let found = convert::load_song(song_id).map(|song| {
-                let cover = song
-                    .videos
-                    .iter()
-                    .take(3)
-                    .find_map(|v| tabpak::audio::cover(&v.id));
+            let found = song::load_song(song_id, &Http).map(|song| {
+                let cover = cover::fetch(song.videos().iter().map(|v| &v.id), &Http);
                 (song, cover)
             });
             let _ = tx.send(Msg::Song(ticket, Box::new(found)));
@@ -478,7 +439,7 @@ impl App {
         self.stage = Stage::Searching;
         let (tx, ticket, ctx) = (self.tx.clone(), self.ticket, ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Hits(ticket, songsterr::search(&words)));
+            let _ = tx.send(Msg::Hits(ticket, songsterr::search(&words, &Http)));
             ctx.request_repaint();
         });
     }
@@ -524,18 +485,15 @@ impl App {
             .filter(|(_, on)| **on)
             .map(|(p, _)| p.index)
             .collect();
-        let req = Request {
-            parts,
-            source,
-            out_dir: self.prefs.songs_dir.clone(),
-            offset,
-        };
+        let mut req = Request::new(parts, source, self.prefs.songs_dir.clone());
+        req.offset = offset;
+        req.workers = host::stem_workers();
         let song = loaded.song.clone();
         let ticket = self.begin_job();
         self.prefs.save();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let done = convert::convert(&song, &req, &mut |step, fraction| {
+            let done = convert::convert(&song, &req, &Http, &mut |step, fraction| {
                 let _ = tx.send(Msg::Step(ticket, step, fraction));
                 ctx.request_repaint();
             });
@@ -550,21 +508,15 @@ impl App {
                 Msg::Hits(ticket, found) if ticket == self.ticket => {
                     self.stage = match found {
                         Ok(hits) => Stage::Hits(hits),
-                        Err(e) => Stage::Failed(format!(
-                            "Songsterr didn't answer ({e}). Check the connection and try again."
-                        )),
+                        Err(e) => Stage::Failed(e.to_string()),
                     }
                 }
                 Msg::Song(ticket, found) if ticket == self.ticket => match *found {
                     Ok((song, cover)) => {
-                        let kind = match songsterr::instrument_in_link(&self.asked) {
-                            Some("bass") => Some(Kind::Bass),
-                            Some(_) => Some(Kind::Guitar),
-                            None => None,
-                        };
+                        let kind = songsterr::instrument_in_link(&self.asked);
                         self.show_song(song, cover, kind);
                     }
-                    Err(e) => self.stage = Stage::Failed(e),
+                    Err(e) => self.stage = Stage::Failed(e.to_string()),
                 },
                 Msg::Hits(..) | Msg::Song(..) => {}
                 Msg::Step(ticket, step, fraction) => {
@@ -576,7 +528,7 @@ impl App {
                     if ticket == self.job_ticket {
                         self.job = match *done {
                             Ok(done) => Job::Done(Box::new(done)),
-                            Err(e) => Job::Failed(e),
+                            Err(e) => Job::Failed(e.to_string()),
                         };
                     }
                     self.refresh_saved(ctx);
@@ -830,7 +782,7 @@ impl App {
 
     fn hits(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect) {
         let th = t();
-        let have: Vec<u64> = self.saved.iter().filter_map(|s| s.song_id).collect();
+        let have: Vec<u64> = self.saved.iter().filter_map(Saved::song_id).collect();
         let Stage::Hits(hits) = &self.stage else {
             return;
         };
@@ -948,7 +900,7 @@ impl App {
 
         // the song
         let art = Rect::from_min_size(r.min, vec2(132.0, 132.0));
-        if let (Some(jpeg), Some(id)) = (loaded.cover_jpeg.take(), loaded.song.id) {
+        if let (Some(jpeg), Some(id)) = (loaded.cover_jpeg.take(), loaded.song.songsterr_id()) {
             loaded.cover = texture(&ctx, &format!("song-{id}"), &jpeg);
         }
         let song = &loaded.song;
@@ -991,12 +943,12 @@ impl App {
             tw,
         );
         let synced = song
-            .videos
+            .videos()
             .iter()
             .map(|v| v.points.len())
             .max()
             .unwrap_or(0);
-        let sync = match (song.videos.len(), synced) {
+        let sync = match (song.videos().len(), synced) {
             (0, _) => "No recording is synced to this tab: use Songsterr's sound".to_string(),
             (_, points) if points >= song.measures => {
                 "Synced to the recording  \u{00b7}  every measure".to_string()
@@ -1013,7 +965,7 @@ impl App {
             p,
             pos2(chip.min.x + 16.0, chip.center().y),
             4.0,
-            if song.videos.is_empty() {
+            if song.videos().is_empty() {
                 th.late
             } else {
                 th.hit
@@ -1179,7 +1131,7 @@ impl App {
             }
             0 => tracks.push((
                 "The recording".into(),
-                if song.videos.is_empty() {
+                if song.videos().is_empty() {
                     "no video to take it from"
                 } else {
                     "one track, from YouTube"
@@ -1411,7 +1363,7 @@ impl App {
                 if done.parts.len() == 1 { "" } else { "s" },
                 thousands(notes)
             );
-            if done.in_step.is_some_and(|(_, places)| places > 0) && !done.out_of_step {
+            if done.in_step.is_some_and(|(_, places)| places > 0) && done.out_of_step.is_empty() {
                 facts.push_str("  \u{00b7}  in sync");
             }
             paint::dot(p, pos2(sx + 5.0, foot.min.y + 14.0), 5.0, th.hit);
@@ -1471,7 +1423,7 @@ impl App {
             )
             .clicked()
             {
-                open_path(&path, true);
+                let _ = host::open_path(&path, true);
             }
             let open = Rect::from_min_size(
                 pos2(foot.max.x - 136.0, foot.min.y + 5.0),
@@ -1487,11 +1439,11 @@ impl App {
             )
             .clicked()
             {
-                open_quickrs();
+                let _ = quickrs::launch();
             }
         }
         if let Job::Done(done) = &self.job
-            && let Some(note) = done.notes.first()
+            && let Some(note) = done.warnings().next()
         {
             line(
                 p,
@@ -1499,7 +1451,7 @@ impl App {
                 pos2(r.min.x, foot.max.y + 4.0),
                 11.0,
                 500,
-                if done.out_of_step {
+                if !done.out_of_step.is_empty() {
                     th.miss
                 } else {
                     th.caption
@@ -1580,7 +1532,7 @@ impl App {
         .clicked()
             || open_key
         {
-            open_quickrs();
+            let _ = quickrs::launch();
         }
         let half = (w - 8.0) / 2.0;
         let small = ButtonStyle {
@@ -1591,7 +1543,7 @@ impl App {
         let folder = Rect::from_min_size(pos2(x, open.min.y - 12.0 - 30.0), vec2(half, 30.0));
         if widgets::button(ui, folder, "side-folder", "Open folder", "", small).clicked() {
             let _ = std::fs::create_dir_all(&self.prefs.songs_dir);
-            open_path(&self.prefs.songs_dir, false);
+            let _ = host::open_path(&self.prefs.songs_dir, false);
         }
         let change = folder.translate(vec2(half + 8.0, 0.0));
         if widgets::button(ui, change, "side-change", "Change\u{2026}", "", small).clicked()
@@ -1602,7 +1554,7 @@ impl App {
         {
             self.prefs.songs_dir = dir;
             self.prefs.save();
-            self.quickrs_knows = convert::quickrs_knows(&self.prefs.songs_dir);
+            self.quickrs_knows = quickrs::knows(&self.prefs.songs_dir);
             self.refresh_saved(&ctx);
         }
         let mut fy = folder.min.y - 10.0;
@@ -1610,7 +1562,7 @@ impl App {
             let add = Rect::from_min_size(pos2(x, fy - 30.0), vec2(w, 30.0));
             if widgets::button(ui, add, "side-add", "Add this folder to quickRS", "", small)
                 .clicked()
-                && convert::quickrs_add(&self.prefs.songs_dir).is_ok()
+                && quickrs::add(&self.prefs.songs_dir).is_ok()
             {
                 self.quickrs_knows = Some(true);
             }
@@ -1662,7 +1614,7 @@ impl App {
         }
         let mut again = None;
         let on_stage = if let Stage::Song(loaded) = &self.stage {
-            loaded.song.id
+            loaded.song.songsterr_id()
         } else {
             None
         };
@@ -1672,7 +1624,7 @@ impl App {
                 vec2(side.width() - 20.0, row_h),
             );
             let resp = widgets::interact(ui, row, ("saved", i), Sense::click());
-            let current = s.song_id.is_some() && s.song_id == on_stage;
+            let current = s.song_id().is_some() && s.song_id() == on_stage;
             if current {
                 paint::inset(p, row.shrink2(vec2(0.0, 2.0)), Some(14.0), 2.0, Fill::Base);
             }
@@ -1680,7 +1632,7 @@ impl App {
                 if !current {
                     paint::rrect(p, row.shrink2(vec2(0.0, 2.0)), 14.0, th.base_hi);
                 }
-                if s.song_id.is_some() {
+                if s.song_id().is_some() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             }
@@ -1709,7 +1661,7 @@ impl App {
                 tw,
             );
             let mut under = s.artist.clone();
-            if s.songsterr_sound {
+            if s.songsterr_sound() {
                 under.push_str("  \u{00b7}  Songsterr sound");
             } else if !s.parts.is_empty() {
                 under.push_str(&format!(
@@ -1728,7 +1680,7 @@ impl App {
                 tw,
             );
             if resp.clicked() {
-                again = s.song_id;
+                again = s.song_id();
             }
         }
         if self.saved.len() > rows && rows > 0 {
@@ -1788,15 +1740,18 @@ mod tests {
             invalid.map(|text| (text, offset_seconds(&source, text))),
             invalid.map(|text| (text, Err("--offset takes finite seconds, like -0.03"))),
         );
-        assert_eq!(offset_seconds(&source, " "), Ok(0.0));
-        assert_eq!(offset_seconds(&source, " -30,5 "), Ok(-0.0305));
+        assert_eq!(offset_seconds(&source, " "), Ok(Offset::ZERO));
+        assert_eq!(
+            offset_seconds(&source, " -30,5 "),
+            Ok(Offset::from_seconds(-0.0305).unwrap())
+        );
     }
 
     #[test]
     fn desktop_offset_ignores_hidden_text() {
         let offsets = [Source::Recording, Source::Songsterr]
             .map(|source| ["NaN", "250"].map(|text| offset_seconds(&source, text)));
-        assert_eq!(offsets, [[Ok(0.0); 2]; 2]);
+        assert_eq!(offsets, [[Ok(Offset::ZERO); 2]; 2]);
     }
 
     #[test]
@@ -1813,12 +1768,12 @@ mod tests {
         let second = app.begin_job();
         app.tx.send(Msg::Step(first, Step::Pack, 0.5)).unwrap();
         app.tx
-            .send(Msg::Done(first, Box::new(Err("first".into()))))
+            .send(Msg::Done(first, Box::new(Err(Error::new("first", "")))))
             .unwrap();
         app.take_messages(&ctx);
         assert!(matches!(app.job, Job::Running(Step::Audio, _)));
         app.tx
-            .send(Msg::Done(second, Box::new(Err("second".into()))))
+            .send(Msg::Done(second, Box::new(Err(Error::new("second", "")))))
             .unwrap();
         app.take_messages(&ctx);
         assert!(matches!(&app.job, Job::Failed(e) if e == "second"));

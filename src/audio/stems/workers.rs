@@ -106,8 +106,6 @@ struct Worker<'a> {
     scratch: &'a Path,
     total: &'a Mutex<usize>,
     stop: &'a Stop,
-    #[cfg(test)]
-    fault: Option<super::Fault>,
 }
 
 impl<'a> Worker<'a> {
@@ -117,11 +115,6 @@ impl<'a> Worker<'a> {
             file,
             total: self.total,
             stop: self.stop,
-            #[cfg(test)]
-            write: self
-                .fault
-                .filter(|_| stream.id == 3)
-                .and_then(super::Fault::writer),
         };
         ogg_encoder(self.rate, stream.channels, sink).map_err(Failure::Encode)
     }
@@ -137,10 +130,6 @@ impl<'a> Worker<'a> {
             Work::Encode(stream, mut block, gain) => {
                 if block.frames() == 0 {
                     return Ok(Reply::Written);
-                }
-                #[cfg(test)]
-                if stream.id == 3 && self.fault == Some(super::Fault::Encode) {
-                    return Err(Failure::Encode("injected encoder failure".into()));
                 }
                 if !self.encoders.contains_key(&stream.id) {
                     let encoder = self.encoder(stream)?;
@@ -220,8 +209,6 @@ pub(super) fn run<T>(
         for _ in 0..processing.workers.get() {
             let (send, receive) = sync_channel(QUEUE_CAPACITY);
             let (total, stop) = (&total, &stop);
-            #[cfg(test)]
-            let fault = processing.fault;
             let reply = send_reply.clone();
             std::thread::Builder::new()
                 .spawn_scoped(scope, move || {
@@ -231,8 +218,6 @@ pub(super) fn run<T>(
                         scratch,
                         total,
                         stop,
-                        #[cfg(test)]
-                        fault,
                     }
                     .serve(receive, reply);
                 })

@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::domain::{Kind, TabTrack};
+use crate::error::Error;
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -32,35 +33,48 @@ fn required_text(value: &Value, key: &str) -> Result<String, String> {
 }
 
 impl Score {
-    pub fn read(path: &Path) -> Result<Self, String> {
+    pub fn read(path: &Path) -> Result<Self, Error> {
         let mut bytes = Vec::new();
         File::open(path)
             .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
             .map_err(|e| {
-                format!("That score file didn't open ({e}). Check the path and try again.")
+                Error::new(
+                    format!("That score file didn't open ({e})."),
+                    "Check the path and try again.",
+                )
             })?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err("The score file is larger than 64 MiB. Use a smaller score.".into());
+            return Err(Error::new(
+                "The score file is larger than 64 MiB.",
+                "Use a smaller score.",
+            ));
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
-            format!("That score file has invalid JSON ({e}). Check the file and try again.")
+            Error::new(
+                format!("That score file has invalid JSON ({e})."),
+                "Check the file and try again.",
+            )
         })?;
         if value["tabpak_score"].as_u64() != Some(1) {
-            return Err(
-                "This score version isn't supported. Use a score with tabpak_score set to 1."
-                    .into(),
-            );
+            return Err(Error::new(
+                "This score version isn't supported.",
+                "Use a score with tabpak_score set to 1.",
+            ));
         }
         if value["timing"].as_str() != Some("songsterr") {
-            return Err(
-                "This score's timing isn't supported. Use a score with songsterr timing.".into(),
-            );
+            return Err(Error::new(
+                "This score's timing isn't supported.",
+                "Use a score with songsterr timing.",
+            ));
         }
         if value["provenance"]["source"].as_str() != Some("file") {
-            return Err("This score needs file provenance. Set provenance.source to file.".into());
+            return Err(Error::new(
+                "This score needs file provenance.",
+                "Set provenance.source to file.",
+            ));
         }
 
-        Self::from_file(value).map_err(|e| format!("{e} Check the score file and try again."))
+        Self::from_file(value).map_err(|e| Error::new(e, "Check the score file and try again."))
     }
 
     fn from_file(mut value: Value) -> Result<Self, String> {

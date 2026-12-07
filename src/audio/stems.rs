@@ -38,45 +38,14 @@ pub(crate) enum MixError {
 pub(crate) struct Processing<'a> {
     pub workers: NonZeroUsize,
     pub cancelled: &'a dyn Fn() -> bool,
-    #[cfg(test)]
-    pub fault: Option<Fault>,
 }
 
 impl<'a> Processing<'a> {
-    pub fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
-        let workers = std::env::var("TABPAK_STEM_WORKERS")
-            .ok()
-            .and_then(|value| value.parse::<NonZeroUsize>().ok())
-            .or_else(|| std::thread::available_parallelism().ok())
-            .unwrap_or(NonZeroUsize::MIN);
+    pub fn new(workers: NonZeroUsize, cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
             workers: workers.min(NonZeroUsize::new(workers::MAX_WORKERS).unwrap()),
             cancelled,
-            #[cfg(test)]
-            fault: None,
         }
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Fault {
-    Encode,
-    FullDisk,
-}
-
-#[cfg(test)]
-type SinkWriter = fn(&mut File, &[u8]) -> io::Result<()>;
-
-#[cfg(test)]
-impl Fault {
-    fn writer(self) -> Option<SinkWriter> {
-        (self == Self::FullDisk).then_some(|_, _| {
-            Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "injected disk is full",
-            ))
-        })
     }
 }
 
@@ -394,8 +363,6 @@ struct Encoded<'a> {
     file: File,
     total: &'a Mutex<usize>,
     stop: &'a Stop,
-    #[cfg(test)]
-    write: Option<SinkWriter>,
 }
 
 impl Write for Encoded<'_> {
@@ -410,14 +377,8 @@ impl Write for Encoded<'_> {
                 .filter(|&next| next <= ENCODED_LIMIT)
                 .ok_or_else(|| io::Error::other("encoded stems exceed the 128 MiB song limit"))?;
         }
-        #[cfg(test)]
-        let result = match self.write {
-            Some(write) => write(&mut self.file, block),
-            None => self.file.write_all(block),
-        };
-        #[cfg(not(test))]
-        let result = self.file.write_all(block);
-        result
+        self.file
+            .write_all(block)
             .inspect_err(|error| {
                 self.stop.fail(Failure::Write(error.to_string()));
             })
@@ -598,7 +559,6 @@ mod tests {
             file: tempfile::tempfile().unwrap(),
             total: &total,
             stop: &stop,
-            write: None,
         };
         let mut first = sink();
         let mut second = sink();

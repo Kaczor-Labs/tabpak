@@ -1,8 +1,13 @@
 //! The same conversion from a terminal: `tabpak info <link>` and `tabpak convert <link>`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::convert::{self, Kind, Request, Source, Step};
+use crate::convert::{self, Request, Source, Step};
+use crate::domain::{Kind, Offset, VideoId, clock};
+use crate::error::Error;
+use crate::host;
+use crate::http::{Http, Transport};
+use crate::song::{self, SongInput};
 use crate::songsterr;
 
 pub const USAGE: &str = "\
@@ -18,41 +23,29 @@ tabpak convert <score.json> --audio <file>   convert without the network
     --out <folder>           where the file goes (default: ~/quickRS-songs)
     --offset <seconds>       move every note by a finite number of seconds (negative: earlier)";
 
-pub const OFFSET_ERROR: &str = "--offset takes finite seconds, like -0.03";
+const OFFSET_ERROR: &str = "--offset takes finite seconds, like -0.03";
 
-pub fn parse_offset(text: &str) -> Result<f64, &'static str> {
-    text.parse::<f64>()
-        .ok()
-        .filter(|offset| offset.is_finite())
-        .ok_or(OFFSET_ERROR)
+fn usage(text: impl Into<String>) -> Error {
+    Error::new(text, "")
 }
 
-fn song_of(
-    text: &str,
-    get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync),
-) -> Result<convert::Song, String> {
-    let id = songsterr::song_id_of(text).ok_or("That isn't a Songsterr link or song number.")?;
-    convert::load_song_with(id, get)
-}
-
-fn clock(seconds: f64) -> String {
-    format!("{}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
+/// Run a command line: print what it says, or the error and exit with 1.
+pub fn main(args: &[String]) {
+    match run(args, &Http) {
+        Ok(text) => println!("{text}"),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Run a command; the text to print, or the error.
-pub fn run(args: &[String]) -> Result<String, String> {
-    run_with(args, &songsterr::http_get)
-}
-
-/// Run a command with a supplied fetcher for song loads and conversions.
-pub fn run_with(
-    args: &[String],
-    get: &(impl Fn(&str) -> Result<Vec<u8>, String> + Sync),
-) -> Result<String, String> {
+pub fn run(args: &[String], net: &dyn Transport) -> Result<String, Error> {
     let mut out = Vec::new();
     match args.first().map(String::as_str) {
         Some("search") => {
-            for hit in songsterr::search(&args[1..].join(" "))? {
+            for hit in songsterr::search(&args[1..].join(" "), net)? {
                 let kinds = [
                     hit.has_guitar.then_some("guitar"),
                     hit.has_bass.then_some("bass"),
@@ -68,7 +61,8 @@ pub fn run_with(
             }
         }
         Some("info") => {
-            let song = song_of(args.get(1).ok_or(USAGE)?, get)?;
+            let input = SongInput::parse(args.get(1).ok_or_else(|| usage(USAGE))?)?;
+            let song = song::load(&input, net)?;
             out.push(format!(
                 "{} - {}  ({} measures, {} at the tab's tempo)",
                 song.artist,
@@ -86,7 +80,7 @@ pub fn run_with(
                     p.notes
                 ));
             }
-            for v in &song.videos {
+            for v in song.videos() {
                 out.push(format!(
                     "  video {}  {}  {} sync points",
                     v.id,
@@ -104,43 +98,28 @@ pub fn run_with(
             ));
         }
         Some("convert") => {
-            let link = args.get(1).ok_or(USAGE)?;
-            let path = Path::new(link);
-            let local = !link.contains("://")
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-            let mut kind = match (!local)
-                .then(|| songsterr::instrument_in_link(link))
-                .flatten()
-            {
-                Some("bass") => Some(Kind::Bass),
-                _ => None,
-            };
-            let mut req = Request {
-                parts: Vec::new(),
-                source: Source::Recording,
-                out_dir: convert::default_songs_dir(),
-                offset: 0.0,
-            };
+            let link = args.get(1).ok_or_else(|| usage(USAGE))?;
+            let mut only = None;
+            let mut req = Request::new(Vec::new(), Source::Recording, host::default_songs_dir());
+            req.workers = host::stem_workers();
             let mut rest = args[2..].iter();
             while let Some(flag) = rest.next() {
                 let mut value = || {
                     rest.next()
-                        .ok_or_else(|| format!("{flag} needs a value\n\n{USAGE}"))
+                        .ok_or_else(|| usage(format!("{flag} needs a value\n\n{USAGE}")))
                 };
                 match flag.as_str() {
                     "--only" => {
-                        kind = match value()?.as_str() {
+                        only = Some(match value()?.as_str() {
                             "bass" => Some(Kind::Bass),
                             "guitar" => Some(Kind::Guitar),
                             "all" => None,
                             other => {
-                                return Err(format!(
+                                return Err(usage(format!(
                                     "--only takes bass, guitar or all, not {other}"
-                                ));
+                                )));
                             }
-                        }
+                        })
                     }
                     "--audio" => {
                         req.source = match value()?.as_str() {
@@ -149,24 +128,29 @@ pub fn run_with(
                             file => Source::File(PathBuf::from(file)),
                         }
                     }
-                    "--video" => {
-                        req.source =
-                            Source::Video(crate::audio::validate_video_id(value()?)?.to_string())
-                    }
+                    "--video" => req.source = Source::Video(VideoId::parse(value()?)?),
                     "--out" => req.out_dir = PathBuf::from(value()?),
-                    "--offset" => req.offset = parse_offset(value()?)?,
-                    other => return Err(format!("unknown option {other}\n\n{USAGE}")),
+                    "--offset" => {
+                        req.offset =
+                            Offset::parse_seconds(value()?).ok_or_else(|| usage(OFFSET_ERROR))?
+                    }
+                    other => return Err(usage(format!("unknown option {other}\n\n{USAGE}"))),
                 }
             }
-            let song = if local {
-                convert::load_score(path)?
-            } else {
-                song_of(link, get)?
+            let input = SongInput::parse(link)?;
+            // a bass link converts the bass parts; any other link, every part
+            let named = match input {
+                SongInput::Songsterr {
+                    kind: Some(Kind::Bass),
+                    ..
+                } => Some(Kind::Bass),
+                _ => None,
             };
-            req.parts = song.parts_of(kind);
+            let song = song::load(&input, net)?;
+            req.parts = song.parts_of(only.unwrap_or(named));
             eprintln!("{} - {}", song.artist, song.title);
             let mut last = (Step::Audio, -1i32);
-            let done = convert::convert_with(&song, &req, get, &mut |step, fraction| {
+            let done = convert::convert(&song, &req, net, &mut |step, fraction| {
                 let now = (step, (fraction * 10.0) as i32);
                 if now != last {
                     last = now;
@@ -197,23 +181,25 @@ pub fn run_with(
                     "  sync check: notes line up with the sound at {hits} of {places} places"
                 );
             }
-            for note in &done.notes {
-                eprintln!("  {note}");
+            for warning in done.warnings() {
+                eprintln!("  {warning}");
             }
             out.push(done.path.display().to_string());
         }
-        _ => return Err(USAGE.into()),
+        _ => return Err(usage(USAGE)),
     }
     Ok(out.join("\n"))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::http::HttpError;
+
     #[test]
     fn convert_refuses_a_bad_video_id_before_any_request() {
         let args = ["convert", "1", "--video", "abc/XYZ0123"].map(String::from);
-        let get = |url: &str| -> Result<Vec<u8>, String> { panic!("unexpected request: {url}") };
-        let error = super::run_with(&args, &get).unwrap_err();
+        let net = |url: &str| -> Result<Vec<u8>, HttpError> { panic!("unexpected request: {url}") };
+        let error = super::run(&args, &net).unwrap_err().to_string();
         assert!(error.contains("YouTube video ID"), "{error}");
     }
 }

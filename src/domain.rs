@@ -3,6 +3,8 @@
 
 use serde_json::Value;
 
+use crate::error::Error;
+
 /// The highest fret a chart uses.
 pub const MAX_FRET: i64 = 24;
 const MAX_SIGNATURE_COMPONENT: i64 = 64;
@@ -55,7 +57,7 @@ impl Kind {
 pub struct VideoId(String);
 
 impl VideoId {
-    pub fn parse(id: &str) -> Result<VideoId, &'static str> {
+    pub fn parse(id: &str) -> Result<VideoId, Error> {
         if id.len() == 11
             && id
                 .bytes()
@@ -63,9 +65,10 @@ impl VideoId {
         {
             Ok(VideoId(id.to_string()))
         } else {
-            Err(
-                "That isn't a YouTube video ID. Use the 11 characters after v= in the video's link.",
-            )
+            Err(Error::new(
+                "That isn't a YouTube video ID.",
+                "Use the 11 characters after v= in the video's link.",
+            ))
         }
     }
 
@@ -78,6 +81,20 @@ impl std::fmt::Display for VideoId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// A YouTube video Songsterr has synced to the tab: one time per played measure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Video {
+    pub id: VideoId,
+    /// None for the song's main video; "alternative", "backing", "playthrough" and the like otherwise.
+    pub feature: Option<String>,
+    pub points: Vec<f64>,
+}
+
+/// A length in minutes and seconds, like 3:07.
+pub fn clock(seconds: f64) -> String {
+    format!("{}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
 }
 
 /// How far to move every note later, in seconds (negative: earlier). Always a finite number.
@@ -251,4 +268,42 @@ pub(crate) fn measures(track: &Value) -> &[Value] {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_id_is_eleven_url_safe_ascii_characters() {
+        for id in ["abcXYZ01234", "-_-_-_-_-_-", "a1B2c3D4e5F"] {
+            assert_eq!(
+                VideoId::parse(id).map(|v| v.to_string()),
+                Ok(id.to_string())
+            );
+        }
+        for id in [
+            "",
+            "abcXYZ0123",
+            "abcXYZ012345",
+            "abc/XYZ0123",
+            "../../../..",
+            "..abcXYZ012",
+            "%(ext)s0123",
+            "abc%2FXYZ01",
+            "abc&XYZ0123",
+            "abc?XYZ0123",
+            "abc XYZ0123",
+            "abcXYZ0123\n",
+            "\tabcXYZ0123",
+            "ąbcXYZ0123",
+            "ąbcXYZ01234",
+        ] {
+            assert!(VideoId::parse(id).is_err(), "{id:?}");
+        }
+        assert_eq!(
+            VideoId::parse("abc/XYZ0123").unwrap_err().to_string(),
+            "That isn't a YouTube video ID. Use the 11 characters after v= in the video's link."
+        );
+    }
 }

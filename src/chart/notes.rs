@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::frac::Frac;
 use super::timing::{TimingGrid, beat_places, room_before};
-use super::{DURATION_OVERFLOW, round_to, round3, tuning_offsets};
+use super::{DurationOverflow, round_to, round3, tuning_offsets};
 use crate::domain::{MAX_FRET, TabTrack, beats, measures, truthy, voices};
 
 /// Notes this long (of a whole note) or longer get a sustain tail.
@@ -159,7 +159,7 @@ fn raw_notes<'a>(
     track: &'a TabTrack,
     grid: &TimingGrid,
     starts: &[f64],
-) -> Result<Vec<RawNote<'a>>, &'static str> {
+) -> Result<Vec<RawNote<'a>>, DurationOverflow> {
     let raw = track.raw();
     let ms = measures(raw);
     let strings = track.strings() as i64;
@@ -203,7 +203,7 @@ fn raw_notes<'a>(
                 let len = if truthy(&beat["graceNote"]) {
                     Frac { n: 1, d: 64 }
                 } else {
-                    Frac::of(&beat["duration"]).ok_or(DURATION_OVERFLOW)?
+                    Frac::of(&beat["duration"]).ok_or(DurationOverflow)?
                 };
                 for n in beat["notes"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                     let (Some(s), Some(f)) = (n["string"].as_i64(), n["fret"].as_i64()) else {
@@ -238,7 +238,7 @@ fn raw_notes<'a>(
 }
 
 /// A tied note lengthens the note before it on its string and passes on what it carries.
-fn merge_ties(notes: Vec<RawNote>) -> Result<Vec<RawNote>, &'static str> {
+fn merge_ties(notes: Vec<RawNote>) -> Result<Vec<RawNote>, DurationOverflow> {
     let mut last: HashMap<i64, usize> = HashMap::new();
     let mut out: Vec<RawNote> = Vec::with_capacity(notes.len());
     for n in notes {
@@ -247,7 +247,7 @@ fn merge_ties(notes: Vec<RawNote>) -> Result<Vec<RawNote>, &'static str> {
         {
             let prev = &mut out[p];
             prev.dur = n.t + n.dur - prev.t;
-            prev.len = prev.len.plus(n.len).ok_or(DURATION_OVERFLOW)?;
+            prev.len = prev.len.plus(n.len).ok_or(DurationOverflow)?;
             prev.tied = true;
             prev.bends.extend(n.bends);
             if let Some(slide) = n.note["slide"].as_str().filter(|s| !s.is_empty()) {
@@ -470,7 +470,7 @@ impl Chart {
         grid: &TimingGrid,
         starts: &[f64],
         name: &str,
-    ) -> Result<Chart, &'static str> {
+    ) -> Result<Chart, DurationOverflow> {
         let strings = track.strings();
         let notes = merge_ties(raw_notes(track, grid, starts)?)?;
         let charted = chart_notes(&notes);

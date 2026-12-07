@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::DURATION_OVERFLOW;
+use super::DurationOverflow;
 use super::frac::Frac;
 use crate::domain::{TabTrack, beats, measures, truthy, voices};
 
@@ -20,12 +20,12 @@ pub struct TimingGrid {
 }
 
 impl TimingGrid {
-    pub fn of(track: &TabTrack) -> Result<TimingGrid, &'static str> {
+    pub fn of(track: &TabTrack) -> Result<TimingGrid, DurationOverflow> {
         TimingGrid::new(track, play_order(track))
     }
 
     /// The grid for a play order from [`play_order`].
-    pub fn new(track: &TabTrack, order: Vec<usize>) -> Result<TimingGrid, &'static str> {
+    pub fn new(track: &TabTrack, order: Vec<usize>) -> Result<TimingGrid, DurationOverflow> {
         let raw = track.raw();
         let (sigs, feels) = (signatures(raw), feels(raw));
         let lengths = measure_lengths(raw, &sigs, &feels)?;
@@ -659,7 +659,7 @@ fn sounding_lengths(
     measure: &Value,
     total: f64,
     feel: Option<Feel>,
-) -> Result<Vec<Vec<f64>>, &'static str> {
+) -> Result<Vec<Vec<f64>>, DurationOverflow> {
     let exact: Vec<Vec<Frac>> = match feel {
         Some(feel) => swung(measure, feel),
         None => voices(measure)
@@ -667,7 +667,7 @@ fn sounding_lengths(
             .map(|v| beats(v).iter().map(|b| Frac::of(&b["duration"])).collect())
             .collect(),
     }
-    .ok_or(DURATION_OVERFLOW)?;
+    .ok_or(DurationOverflow)?;
     Ok(exact
         .iter()
         .map(|v| v.iter().map(|d| d.float().min(total)).collect())
@@ -681,7 +681,7 @@ pub(super) fn room_before(
     feels: &[Option<Feel>],
     idx: usize,
     voice: usize,
-) -> Result<Option<f64>, &'static str> {
+) -> Result<Option<f64>, DurationOverflow> {
     let ms = measures(track);
     (0..idx)
         .rev()
@@ -716,8 +716,8 @@ pub(super) fn beat_places(
     total: f64,
     feel: Option<Feel>,
     first_measure: bool,
-    lent: &dyn Fn(usize) -> Result<Option<f64>, &'static str>,
-) -> Result<Vec<Vec<Place>>, &'static str> {
+    lent: &dyn Fn(usize) -> Result<Option<f64>, DurationOverflow>,
+) -> Result<Vec<Vec<Place>>, DurationOverflow> {
     voices(measure)
         .iter()
         .zip(sounding_lengths(measure, total, feel)?)
@@ -837,7 +837,7 @@ fn measure_lengths(
     track: &Value,
     sigs: &[[i64; 2]],
     feels: &[Option<Feel>],
-) -> Result<Vec<f64>, &'static str> {
+) -> Result<Vec<f64>, DurationOverflow> {
     let (ms, pickup) = (measures(track), truthy(&track["anacrusis"]));
     let total = |i: usize| sigs[i][0] as f64 / sigs[i][1] as f64;
     let is_grace = |b: &Value| truthy(&b["graceNote"]);

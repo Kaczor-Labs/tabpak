@@ -1,6 +1,8 @@
 //! A tab track to a feedpak chart: measures in playing order, each placed in time by the sync points, then
 //! notes, chords, hand positions and the song's beat grid.
 
+use crate::error::Error;
+
 mod frac;
 mod notes;
 #[cfg(test)]
@@ -16,8 +18,18 @@ pub use timeline::{density, section_marks, timeline};
 pub use timing::{Slot, TimingGrid, play_order, slot_times};
 pub use tuning::{tuning_name, tuning_offsets};
 
-const DURATION_OVERFLOW: &str =
-    "The beat durations exceed the supported range. Check the beat durations and try again.";
+/// Beat durations that add up past what tabpak counts exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DurationOverflow;
+
+impl From<DurationOverflow> for Error {
+    fn from(_: DurationOverflow) -> Error {
+        Error::new(
+            "The beat durations exceed the supported range.",
+            "Check the beat durations and try again.",
+        )
+    }
+}
 
 /// Round to a number of decimal places by the value's exact decimal expansion, so a time that sits half a
 /// millisecond between two others lands the same way everywhere.
