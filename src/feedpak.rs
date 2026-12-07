@@ -5,13 +5,112 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 pub use zip::CompressionMethod;
 
+use crate::domain::Kind;
+
 pub const VERSION: &str = "1.19.0";
+/// The beat grid's file in the pack.
+pub const TIMELINE: &str = "song_timeline.json";
+
+/// What a feedpak's manifest lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Manifest {
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration: f64,
+    pub transcriber: String,
+    pub arrangements: Vec<Arrangement>,
+    pub stems: Vec<Stem>,
+    /// The cover's file in the pack.
+    pub cover: Option<String>,
+    pub provenance: Provenance,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arrangement {
+    pub id: String,
+    pub name: String,
+    pub kind: Kind,
+    pub file: String,
+    pub tuning: Vec<i64>,
+    pub capo: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stem {
+    pub id: String,
+    pub file: String,
+    pub default: bool,
+    pub name: Option<String>,
+}
+
+/// Where the song came from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Provenance {
+    Songsterr {
+        song_id: Option<u64>,
+        revision_id: Option<i64>,
+        video_id: String,
+        /// "youtube", "songsterr" or "file".
+        audio: String,
+    },
+    Score {
+        score_id: String,
+    },
+}
+
+impl Manifest {
+    pub fn to_yaml(&self) -> String {
+        let mut fields = Map::new();
+        fields.insert("feedpak_version".into(), json!(VERSION));
+        fields.insert("title".into(), json!(self.title));
+        fields.insert("artist".into(), json!(self.artist));
+        if let Some(album) = &self.album {
+            fields.insert("album".into(), json!(album));
+        }
+        fields.insert("duration".into(), json!(self.duration));
+        fields.insert(
+            "authors".into(),
+            json!([{"name": self.transcriber, "role": "transcriber"}]),
+        );
+        let arrangements = self.arrangements.iter().map(|a| {
+            json!({"id": a.id, "name": a.name, "type": a.kind.label(), "file": a.file, "tuning": a.tuning, "capo": a.capo})
+        });
+        fields.insert("arrangements".into(), arrangements.collect());
+        let stems = self.stems.iter().map(|s| {
+            let mut stem = json!({"id": s.id, "file": s.file, "default": s.default});
+            if let Some(name) = &s.name {
+                stem["name"] = json!(name);
+            }
+            stem
+        });
+        fields.insert("stems".into(), stems.collect());
+        fields.insert("song_timeline".into(), json!(TIMELINE));
+        if let Some(cover) = &self.cover {
+            fields.insert("cover".into(), json!(cover));
+        }
+        let (key, block) = match &self.provenance {
+            Provenance::Score { score_id } => ("tabpak", json!({"score_id": score_id})),
+            Provenance::Songsterr {
+                song_id,
+                revision_id,
+                video_id,
+                audio,
+            } => (
+                "songsterr",
+                json!({"song_id": song_id, "revision_id": revision_id, "video_id": video_id, "audio": audio}),
+            ),
+        };
+        fields.insert(key.into(), block);
+        yaml(&Value::Object(fields))
+    }
+}
 
 /// The manifest as YAML: mappings, lists of mappings, scalars and short number lists are all it holds.
-pub fn yaml(value: &Value) -> String {
+fn yaml(value: &Value) -> String {
     let mut out = String::new();
     write_yaml(value, 0, &mut out);
     out
@@ -163,11 +262,23 @@ pub struct Saved {
     pub artist: String,
     pub parts: Vec<String>,
     pub seconds: f64,
-    pub song_id: Option<u64>,
-    /// Made with Songsterr's own sound instead of a recording.
-    pub songsterr_sound: bool,
+    pub provenance: Option<Provenance>,
     pub cover: Option<Vec<u8>>,
     pub modified: std::time::SystemTime,
+}
+
+impl Saved {
+    pub fn song_id(&self) -> Option<u64> {
+        match &self.provenance {
+            Some(Provenance::Songsterr { song_id, .. }) => *song_id,
+            _ => None,
+        }
+    }
+
+    /// Made with Songsterr's own sound instead of a recording.
+    pub fn songsterr_sound(&self) -> bool {
+        matches!(&self.provenance, Some(Provenance::Songsterr { audio, .. }) if audio == "songsterr")
+    }
 }
 
 fn quoted(rest: &str) -> String {
@@ -191,14 +302,14 @@ pub fn read_saved(path: &Path) -> Option<Saved> {
         artist: String::new(),
         parts: Vec::new(),
         seconds: 0.0,
-        song_id: None,
-        songsterr_sound: false,
+        provenance: None,
         cover: None,
         modified: std::fs::metadata(path)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH),
     };
     let (mut block, mut cover_path) = (String::new(), None);
+    let mut origin: Option<(String, Vec<(String, String)>)> = None;
     for line in text.lines() {
         let top = !line.starts_with([' ', '-']);
         let Some((key, rest)) = line.trim_start_matches([' ', '-']).split_once(':') else {
@@ -206,6 +317,9 @@ pub fn read_saved(path: &Path) -> Option<Saved> {
         };
         if top {
             block = key.to_string();
+            if key == "songsterr" || key == "tabpak" {
+                origin = Some((block.clone(), Vec::new()));
+            }
             match key {
                 "title" => saved.title = quoted(rest),
                 "artist" => saved.artist = quoted(rest),
@@ -215,12 +329,30 @@ pub fn read_saved(path: &Path) -> Option<Saved> {
             }
         } else if block == "arrangements" && key == "name" {
             saved.parts.push(quoted(rest));
-        } else if block == "songsterr" && key == "song_id" {
-            saved.song_id = rest.trim().parse().ok();
-        } else if block == "songsterr" && key == "audio" {
-            saved.songsterr_sound = quoted(rest) == "songsterr";
+        } else if let Some((_, fields)) = origin.as_mut().filter(|(name, _)| *name == block) {
+            fields.push((key.to_string(), rest.to_string()));
         }
     }
+    saved.provenance = origin.map(|(name, fields)| {
+        let field = |key: &str| {
+            fields
+                .iter()
+                .find(|(k, _)| k == key)
+                .map_or("", |(_, v)| v.as_str())
+        };
+        if name == "tabpak" {
+            Provenance::Score {
+                score_id: quoted(field("score_id")),
+            }
+        } else {
+            Provenance::Songsterr {
+                song_id: field("song_id").trim().parse().ok(),
+                revision_id: field("revision_id").trim().parse().ok(),
+                video_id: quoted(field("video_id")),
+                audio: quoted(field("audio")),
+            }
+        }
+    });
     if let Some(name) = cover_path
         && let Ok(mut file) = zip.by_name(&name)
     {
@@ -249,13 +381,6 @@ pub fn list_saved(dir: &Path) -> Vec<Saved> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tabpak-test-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn the_manifest_reads_as_yaml() {
@@ -272,8 +397,8 @@ mod tests {
 
     #[test]
     fn failed_entry_keeps_the_previous_pack_and_removes_its_temp_file() {
-        let dir = scratch("failed-entry");
-        let path = dir.join("song.feedpak");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.feedpak");
         write_zip(
             &path,
             [Entry::bytes(
@@ -290,45 +415,68 @@ mod tests {
         });
         assert_eq!(write_zip(&path, [entry]).unwrap_err(), "entry interrupted");
         assert_eq!(std::fs::read(&path).unwrap(), previous);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
     fn a_written_pack_reads_back_for_the_list() {
-        let dir = scratch("roundtrip");
-        let manifest = json!({
-            "title": "Song: one",
-            "artist": "Artist",
-            "duration": 61.0,
-            "arrangements": [{"id": "bass", "name": "Electric Bass"}, {"id": "lead", "name": "Lead"}],
-            "cover": "cover.jpg",
-            "songsterr": {"song_id": 42, "audio": "songsterr"},
-        });
-        let path = dir.join("Artist - Song one.feedpak");
+        let dir = tempfile::tempdir().unwrap();
+        let arrangement = |id: &str, name: &str, kind| Arrangement {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            file: format!("arrangements/{id}.json"),
+            tuning: vec![0; 4],
+            capo: 0,
+        };
+        let provenance = Provenance::Songsterr {
+            song_id: Some(42),
+            revision_id: Some(7),
+            video_id: "abcXYZ01234".into(),
+            audio: "songsterr".into(),
+        };
+        let manifest = Manifest {
+            title: "Song: one".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration: 61.0,
+            transcriber: "Someone".into(),
+            arrangements: vec![
+                arrangement("bass", "Electric Bass", Kind::Bass),
+                arrangement("lead", "Lead", Kind::Guitar),
+            ],
+            stems: Vec::new(),
+            cover: Some("cover.jpg".into()),
+            provenance: provenance.clone(),
+        };
+        let path = dir.path().join("Artist - Song one.feedpak");
         write_zip(
             &path,
             [
                 Entry::bytes(
                     "manifest.yaml",
                     CompressionMethod::Deflated,
-                    yaml(&manifest).into_bytes(),
+                    manifest.to_yaml().into_bytes(),
                 ),
                 Entry::bytes("cover.jpg", CompressionMethod::Stored, vec![1, 2, 3]),
             ],
         )
         .unwrap();
-        let saved = &list_saved(&dir)[0];
+        let saved = &list_saved(dir.path())[0];
         assert_eq!(
             (saved.title.as_str(), saved.artist.as_str(), saved.seconds),
             ("Song: one", "Artist", 61.0)
         );
         assert_eq!(saved.parts, vec!["Electric Bass", "Lead"]);
+        assert_eq!(saved.provenance, Some(provenance));
         assert_eq!(
-            (saved.song_id, saved.songsterr_sound, saved.cover.clone()),
+            (
+                saved.song_id(),
+                saved.songsterr_sound(),
+                saved.cover.clone()
+            ),
             (Some(42), true, Some(vec![1, 2, 3]))
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,20 +1,13 @@
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use tabpak::{cli, convert, feedpak};
+use tabpak::http::HttpError;
+use tabpak::{cli, feedpak};
 use zip::ZipArchive;
-
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn entry(pack: &mut ZipArchive<File>, name: &str) -> String {
     let mut text = String::new();
@@ -48,7 +41,7 @@ fn offline_convert(songs_dir: &Path) -> Command {
         .arg("convert")
         .arg(root.join("tests/fixtures/offline-score.json"))
         .arg("--audio")
-        .arg(root.join("harness/fixtures/file.wav"))
+        .arg(root.join("tests/fixtures/file.wav"))
         .arg("--out")
         .arg(songs_dir);
     command
@@ -71,39 +64,6 @@ fn cli_rejects_non_finite_offsets() {
     assert!(!songs_dir.exists());
     for output in outputs {
         assert!(String::from_utf8_lossy(&output.stderr).contains("--offset takes finite seconds"));
-    }
-}
-
-#[test]
-fn conversion_rejects_non_finite_offsets_before_audio() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let fixture: Value =
-        serde_json::from_str(include_str!("../harness/fixtures/song.json")).unwrap();
-    let song = convert::song_from(
-        &fixture["meta"],
-        fixture["tracks"].as_array().unwrap().clone(),
-        Vec::new(),
-    )
-    .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    for offset in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let request = convert::Request {
-            parts: song.parts_of(None),
-            source: convert::Source::File(root.join("harness/fixtures/file.wav")),
-            out_dir: dir.path().join("songs"),
-            offset,
-        };
-        let error = convert::convert_with(
-            &song,
-            &request,
-            &|_| panic!("unexpected request"),
-            &mut |_, _| {
-                panic!("conversion started with offset {offset}");
-            },
-        )
-        .unwrap_err();
-        assert_eq!(error, "The offset must be a finite number of seconds.");
-        assert!(!request.out_dir.exists());
     }
 }
 
@@ -131,27 +91,25 @@ fn cli_uses_the_last_only_flag() {
 
 #[test]
 fn offline_score_converts_and_appears_in_saved_songs() {
-    let dir =
-        TempDir(std::env::temp_dir().join(format!("tabpak-offline-test-{}", std::process::id())));
-    fs::create_dir(&dir.0).unwrap();
-    let score = dir.0.join("score.json");
+    let dir = tempfile::tempdir().unwrap();
+    let score = dir.path().join("score.json");
     let fixture = include_str!("fixtures/offline-score.json");
     fs::write(&score, fixture).unwrap();
-    let audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/fixtures/file.wav");
+    let audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file.wav");
     let mut args = [
         "convert".into(),
         score.to_str().unwrap().into(),
         "--audio".into(),
         audio.to_str().unwrap().into(),
         "--out".into(),
-        dir.0.to_str().unwrap().into(),
+        dir.path().to_str().unwrap().into(),
     ];
     let requests = AtomicUsize::new(0);
-    let get = |url: &str| -> Result<Vec<u8>, String> {
+    let net = |url: &str| -> Result<Vec<u8>, HttpError> {
         requests.fetch_add(1, Ordering::Relaxed);
         panic!("unexpected request: {url}")
     };
-    let run = |args: &[String]| cli::run_with(args, &get);
+    let run = |args: &[String]| cli::run(args, &net).map_err(|e| e.to_string());
     let path = run(&args).unwrap_or_else(|message| panic!("{message}"));
     let mut pack = ZipArchive::new(File::open(&path).unwrap()).unwrap();
     let manifest = entry(&mut pack, "manifest.yaml");
@@ -187,14 +145,14 @@ fn offline_score_converts_and_appears_in_saved_songs() {
         ]
     );
     assert_eq!(bass["chords"], json!([]));
-    let saved = feedpak::list_saved(&dir.0);
+    let saved = feedpak::list_saved(dir.path());
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].path, Path::new(&path));
     assert_eq!(saved[0].title, "Paper Kites");
     assert_eq!(saved[0].artist, "Test Band");
     assert_eq!(saved[0].parts, ["High strings", "Low strings"]);
-    assert_eq!(saved[0].song_id, None);
-    assert!(!saved[0].songsterr_sound);
+    assert_eq!(saved[0].song_id(), None);
+    assert!(!saved[0].songsterr_sound());
     assert!(saved[0].cover.is_none());
     drop(pack);
 
@@ -272,37 +230,30 @@ fn offline_score_converts_and_appears_in_saved_songs() {
     assert_eq!(requests.load(Ordering::Relaxed), 0);
 }
 
-fn convert_score(
-    case: &str,
-    edit: impl FnOnce(&mut Value),
-    check: impl FnOnce(Result<String, String>),
-) {
-    let dir =
-        TempDir(std::env::temp_dir().join(format!("tabpak-offline-{}-{case}", std::process::id())));
-    fs::create_dir(&dir.0).unwrap();
+fn convert_score(edit: impl FnOnce(&mut Value), check: impl FnOnce(Result<String, String>)) {
+    let dir = tempfile::tempdir().unwrap();
     let mut score: Value =
         serde_json::from_str(include_str!("fixtures/offline-score.json")).unwrap();
     edit(&mut score["tracks"][0]["data"]);
-    let path = dir.0.join("score.json");
+    let path = dir.path().join("score.json");
     fs::write(&path, score.to_string()).unwrap();
-    let audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/fixtures/file.wav");
-    check(cli::run_with(
-        &[
-            "convert".into(),
-            path.to_str().unwrap().into(),
-            "--audio".into(),
-            audio.to_str().unwrap().into(),
-            "--out".into(),
-            dir.0.to_str().unwrap().into(),
-        ],
-        &|_| panic!("offline conversion made a request"),
-    ));
+    let audio = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file.wav");
+    let net =
+        |_: &str| -> Result<Vec<u8>, HttpError> { panic!("offline conversion made a request") };
+    let args = [
+        "convert".into(),
+        path.to_str().unwrap().into(),
+        "--audio".into(),
+        audio.to_str().unwrap().into(),
+        "--out".into(),
+        dir.path().to_str().unwrap().into(),
+    ];
+    check(cli::run(&args, &net).map_err(|e| e.to_string()));
 }
 
 #[test]
 fn offline_score_rejects_out_of_range_duration() {
     convert_score(
-        "duration",
         |track| {
             track["measures"][0]["voices"][0]["beats"][0]["duration"] = json!([i64::MIN, -1]);
         },
@@ -312,9 +263,8 @@ fn offline_score_rejects_out_of_range_duration() {
 
 #[test]
 fn offline_score_rejects_overflowing_duration_sum() {
-    for (case, feel, tied) in [("tied-sum", "off", true), ("swung-sum", "8th", false)] {
+    for (feel, tied) in [("off", true), ("8th", false)] {
         convert_score(
-            case,
             |track| {
                 let measure = &mut track["measures"][0];
                 measure["tripletFeel"] = json!(feel);
@@ -340,9 +290,8 @@ fn offline_score_rejects_overflowing_duration_sum() {
 
 #[test]
 fn offline_score_rejects_oversized_signature() {
-    for (case, signature) in [("numerator", [65, 4]), ("denominator", [4, 65])] {
+    for signature in [[65, 4], [4, 65]] {
         convert_score(
-            case,
             |track| track["measures"][0]["signature"] = json!(signature),
             |result| match result {
                 Err(error) => assert!(error.contains("time signature"), "{error}"),
@@ -361,7 +310,6 @@ fn offline_score_rejects_oversized_signature() {
 #[test]
 fn offline_score_caps_capo_and_keeps_frets_nonnegative() {
     convert_score(
-        "capo",
         |track| {
             track["capo"] = json!(i64::MAX);
             track["measures"][0]["voices"][1]["beats"][1]["notes"][0]["fret"] = json!(-25);
@@ -380,7 +328,6 @@ fn offline_score_caps_capo_and_keeps_frets_nonnegative() {
 #[test]
 fn offline_score_rejects_overflowing_tempo_measure() {
     convert_score(
-        "tempo",
         |track| {
             track["automations"]["tempo"] = json!([
                 {"measure": 1, "bpm": 120},

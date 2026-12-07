@@ -1,5 +1,5 @@
 [workspace]
-members = ["desktop"]
+members = ["desktop", "harness"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,10 @@ fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
 fastframe-file = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
 serde_json = { version = "1", features = ["preserve_order"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# quickRS's own crates at one tag: the window's look, and the player code the pack harness opens packs with.
+qrs-ui = { git = "https://github.com/arpan2711/quickRS-player", tag = "v0.5.6" }
+qrs-audio = { git = "https://github.com/arpan2711/quickRS-player", tag = "v0.5.6" }
+qrs-formats = { git = "https://github.com/arpan2711/quickRS-player", tag = "v0.5.6" }
 
 # The converter and the terminal program. The window is the `desktop` package, so this one builds without it.
 [package]
@@ -33,11 +37,12 @@ tempfile = "3"
 # Audio in: AAC from YouTube, Opus from Songsterr, and whatever file the player brings.
 symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "mp3", "flac", "wav", "pcm", "vorbis", "ogg"] }
 symphonia-opus = "0.1.3"
-lewton = "0.10.2"
-ogg = "0.8"
 # Audio out: Ogg Vorbis, the format every feedpak reader plays.
 vorbis_rs = "0.5"
 image.workspace = true
+
+[dev-dependencies]
+ogg = "0.8"
 
 [profile.release]
 opt-level = 3

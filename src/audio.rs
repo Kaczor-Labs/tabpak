@@ -2,72 +2,27 @@
 //! packed as Ogg Vorbis (the format every feedpak reader plays).
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 use symphonia::core::codecs::audio::{
     AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_VORBIS,
 };
-use symphonia::core::errors::Error;
 use symphonia::core::formats::{
     FormatOptions, FormatReader, Track, TrackType, probe::Hint, well_known::FORMAT_ID_OGG,
 };
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
-use crate::songsterr::http_get;
+use crate::domain::VideoId;
+use crate::host;
 
+mod pool;
 pub(crate) mod stems;
-
-/// Decoded audio, one buffer per channel.
-pub struct Pcm {
-    pub rate: u32,
-    pub channels: Vec<Vec<f32>>,
-}
-
-impl Pcm {
-    pub fn seconds(&self) -> f64 {
-        self.channels
-            .first()
-            .map(|c| c.len() as f64 / self.rate as f64)
-            .unwrap_or(0.0)
-    }
-}
-
-/// Folders a Mac app started from Finder doesn't have on its PATH.
-const EXTRA_DIRS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
-
-fn search_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(Path::new(&home).join(".local/bin"));
-    }
-    dirs.extend(EXTRA_DIRS.iter().map(PathBuf::from));
-    dirs
-}
-
-pub fn find_tool(name: &str) -> Option<PathBuf> {
-    search_dirs()
-        .into_iter()
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-}
-
-fn tool(name: &str) -> Result<Command, String> {
-    let path = find_tool(name)
-        .ok_or_else(|| format!("{name} isn't installed. In Terminal: brew install {name}"))?;
-    let mut cmd = Command::new(path);
-    if let Ok(joined) = std::env::join_paths(search_dirs()) {
-        cmd.env("PATH", joined); // yt-dlp looks for its own helpers there
-    }
-    Ok(cmd)
-}
 
 fn last_line(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
@@ -80,27 +35,22 @@ fn last_line(stderr: &[u8]) -> String {
     line.split(". ").next().unwrap_or(line).to_string()
 }
 
-/// A YouTube video ID is 11 letters, digits, `_` or `-`; anything else must not reach yt-dlp or a URL.
-pub fn validate_video_id(id: &str) -> Result<&str, &'static str> {
-    if id.len() == 11
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        Ok(id)
-    } else {
-        Err("That isn't a YouTube video ID. Use the 11 characters after v= in the video's link.")
-    }
+/// Why a video's audio didn't download.
+pub(crate) enum DownloadError {
+    /// A helper program isn't installed, so no other video downloads either.
+    ToolMissing(crate::error::Error),
+    Failed(String),
 }
 
 /// Download a YouTube video's audio into `dir`; `progress` gets 0 to 1.
-pub fn download(
-    video_id: &str,
+pub(crate) fn download(
+    video: &VideoId,
     dir: &Path,
     progress: &mut dyn FnMut(f32),
-) -> Result<PathBuf, String> {
-    validate_video_id(video_id)?;
-    let mut child = tool("yt-dlp")?
+) -> Result<PathBuf, DownloadError> {
+    let failed = DownloadError::Failed;
+    let mut child = host::tool("yt-dlp")
+        .map_err(DownloadError::ToolMissing)?
         .args([
             "--no-warnings",
             "--no-playlist",
@@ -109,12 +59,12 @@ pub fn download(
             "--newline",
         ])
         .args(["-f", "bestaudio[ext=m4a]/bestaudio", "-o"])
-        .arg(dir.join(format!("{video_id}.%(ext)s")))
-        .arg(format!("https://www.youtube.com/watch?v={video_id}"))
+        .arg(dir.join(format!("{video}.%(ext)s")))
+        .arg(format!("https://www.youtube.com/watch?v={video}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("yt-dlp didn't start: {e}"))?;
+        .map_err(|e| failed(format!("yt-dlp didn't start: {e}")))?;
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(percent) = line
@@ -127,16 +77,18 @@ pub fn download(
             }
         }
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| failed(e.to_string()))?;
     if !out.status.success() {
-        return Err(last_line(&out.stderr));
+        return Err(failed(last_line(&out.stderr)));
     }
     std::fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| failed(e.to_string()))?
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .find(|p| p.file_stem().is_some_and(|s| s == video_id))
-        .ok_or_else(|| "yt-dlp finished without a file".to_string())
+        .find(|p| p.file_stem().is_some_and(|s| s == video.as_str()))
+        .ok_or_else(|| failed("yt-dlp finished without a file".to_string()))
 }
 
 /// The built-in decoders plus Opus, which Songsterr's own sound comes in.
@@ -175,225 +127,106 @@ fn track_params(track: &Track) -> Result<&AudioCodecParameters, String> {
     }
 }
 
-struct PacketDecoder {
+/// One audio track decoded packet by packet, without what the encoder added: its lead-in and padding. Every read
+/// or decode error is an error.
+struct PcmStream {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
-    track_id: u32,
+    track: Track,
+    /// The rate and channel count of the first packet, which every packet keeps.
+    spec: Option<(u32, usize)>,
     chunk: Vec<f32>,
     range: Range<usize>,
-    trimmed_start: bool,
+    /// Lead-in frames still to cut, decided at the first frames: the track's delay, unless a packet has cut its own.
+    skip: Option<usize>,
+    trimmed: bool,
     has_samples: bool,
 }
 
-impl PacketDecoder {
-    fn new(format: Box<dyn FormatReader>, track: &Track) -> Result<Self, String> {
+impl PcmStream {
+    fn open(source: Box<dyn MediaSource>, ext: &str) -> Result<Self, String> {
+        let format = probe(source, ext)?;
+        let track = format
+            .default_track(TrackType::Audio)
+            .ok_or("no audio track")?
+            .clone();
         let decoder = codecs()
-            .make_audio_decoder(track_params(track)?, &AudioDecoderOptions::default())
+            .make_audio_decoder(track_params(&track)?, &AudioDecoderOptions::default())
             .map_err(|e| e.to_string())?;
         Ok(Self {
             format,
             decoder,
-            track_id: track.id,
+            track,
+            spec: None,
             chunk: Vec::new(),
             range: 0..0,
-            trimmed_start: false,
+            skip: None,
+            trimmed: false,
             has_samples: false,
         })
     }
 
-    fn samples(&self) -> &[f32] {
+    fn open_file(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        Self::open(Box::new(file), extension(path))
+    }
+
+    /// The rate and channel count of the frames.
+    fn spec(&self) -> (u32, usize) {
+        self.spec.unwrap_or_default()
+    }
+
+    /// The frames the last `advance` decoded, interleaved.
+    fn frames(&self) -> &[f32] {
         &self.chunk[self.range.clone()]
     }
 
-    fn check_audio(&self) -> Result<(), String> {
-        self.has_samples
-            .then_some(())
-            .ok_or_else(|| "no audio decoded".into())
-    }
-
-    fn next(&mut self, strict: bool) -> Result<Option<(u32, usize)>, String> {
+    /// Decode up to the next frames; false at the end of the track.
+    fn advance(&mut self) -> Result<bool, String> {
         loop {
-            let packet = match self.format.next_packet() {
-                Ok(Some(p)) => p,
-                Ok(None) => return Ok(None),
-                Err(Error::ResetRequired) if !strict => return Ok(None),
-                Err(_) if !strict && self.has_samples => return Ok(None),
-                Err(e) => return Err(e.to_string()),
+            let Some(packet) = self.format.next_packet().map_err(|e| e.to_string())? else {
+                return if self.has_samples {
+                    Ok(false)
+                } else {
+                    Err("no audio decoded".into())
+                };
             };
-            if packet.track_id != self.track_id {
+            if packet.track_id != self.track.id {
                 continue;
             }
-            let buf = match self.decoder.decode(&packet) {
-                Ok(buf) => buf,
-                Err(Error::DecodeError(_)) if !strict => continue,
-                Err(e) => return Err(e.to_string()),
-            };
-            let rate = buf.spec().rate();
-            let count = buf.spec().channels().count();
+            let buf = self.decoder.decode(&packet).map_err(|e| e.to_string())?;
+            let spec = (buf.spec().rate(), buf.spec().channels().count());
+            if *self.spec.get_or_insert(spec) != spec {
+                return Err("audio format changed while decoding".into());
+            }
+            let count = spec.1.max(1);
             self.chunk.clear();
             buf.copy_to_vec_interleaved(&mut self.chunk);
-            // The encoder's lead-in and padding are not part of the song.
-            let frames = self.chunk.len() / count.max(1);
+            let frames = self.chunk.len() / count;
             let lead = (packet.trim_start.get() as usize).min(frames);
-            self.trimmed_start |= lead > 0;
             let tail = (packet.trim_end.get() as usize).min(frames - lead);
-            self.range = lead * count..(frames - tail) * count;
-            self.has_samples |= !self.range.is_empty();
-            return Ok(Some((rate, count)));
+            self.trimmed |= lead > 0;
+            if lead + tail == frames {
+                continue;
+            }
+            self.has_samples = true;
+            // Ogg can name the lead-in on the track instead of on its first packets: 6.5 ms in Songsterr's Opus
+            let delay = self.track.delay.unwrap_or(0) as usize;
+            let skip = self
+                .skip
+                .get_or_insert(if self.trimmed { 0 } else { delay });
+            let cut = (*skip).min(frames - lead - tail);
+            *skip -= cut;
+            self.range = (lead + cut) * count..(frames - tail) * count;
+            if !self.range.is_empty() {
+                return Ok(true);
+            }
         }
     }
-}
-
-fn decode_packets(
-    format: Box<dyn FormatReader>,
-    track: &Track,
-    strict: bool,
-    mut consume: impl FnMut(u32, usize, &[f32]) -> Result<(), String>,
-) -> Result<(u32, usize, bool), String> {
-    let mut packets = PacketDecoder::new(format, track)?;
-    let (mut rate, mut count) = (0, 0);
-    while let Some((r, c)) = packets.next(strict)? {
-        (rate, count) = (r, c);
-        consume(rate, count, packets.samples())?;
-    }
-    if rate == 0 || count == 0 {
-        return Err("no audio decoded".into());
-    }
-    packets.check_audio()?;
-    Ok((rate, count, packets.trimmed_start))
-}
-
-fn decode_symphonia(source: Box<dyn MediaSource>, ext: &str) -> Result<Pcm, String> {
-    let format = probe(source, ext)?;
-    let track = format
-        .default_track(TrackType::Audio)
-        .ok_or("no audio track")?
-        .clone();
-    let mut samples = Vec::new();
-    let (rate, count, trimmed_start) = decode_packets(format, &track, false, |_, _, chunk| {
-        samples.extend_from_slice(chunk);
-        Ok(())
-    })?;
-    // Ogg names the lead-in on the track instead of on its first packets: 6.5 ms in Songsterr's Opus
-    let lead = if trimmed_start {
-        0
-    } else {
-        track.delay.unwrap_or(0) as usize
-    };
-    let frames = (samples.len() / count).saturating_sub(lead);
-    let mut channels = vec![Vec::with_capacity(frames); count.min(2)];
-    for frame in samples.chunks_exact(count).skip(lead) {
-        for (c, buf) in channels.iter_mut().enumerate() {
-            buf.push(frame[c]);
-        }
-    }
-    Ok(Pcm { rate, channels })
-}
-
-fn decode_file(path: &Path) -> Result<Pcm, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    decode_symphonia(Box::new(file), extension(path))
 }
 
 fn extension(path: &Path) -> &str {
     path.extension().and_then(|e| e.to_str()).unwrap_or("")
-}
-
-fn probe_file(path: &Path) -> Result<Box<dyn FormatReader>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    probe(Box::new(file), extension(path))
-}
-
-fn has_packet_start_trim(format: &mut dyn FormatReader, track: &Track) -> Result<bool, String> {
-    // The gapless Vorbis decoder emits no PCM for its priming packet.
-    let mut priming = track_params(track)?.codec == CODEC_ID_VORBIS;
-    while let Ok(Some(packet)) = format.next_packet() {
-        if packet.track_id == track.id
-            && !std::mem::take(&mut priming)
-            && packet.trim_start.get() > 0
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn stream_pcm(
-    path: &Path,
-    force_track_delay: bool,
-    strict: bool,
-    mut consume: impl FnMut(u32, usize, &[f32]) -> Result<(), String>,
-) -> Result<bool, String> {
-    let mut format = probe_file(path)?;
-    let track = format
-        .default_track(TrackType::Audio)
-        .ok_or("no audio track")?
-        .clone();
-    let delay = track.delay.unwrap_or(0) as usize;
-    let packet_trim = if delay > 0 && !force_track_delay {
-        let found = has_packet_start_trim(&mut *format, &track)?;
-        format = probe_file(path)?;
-        found
-    } else {
-        false
-    };
-    let mut remaining = if packet_trim { 0 } else { delay };
-    let (_, _, trimmed_start) = decode_packets(format, &track, strict, |rate, count, samples| {
-        if samples.is_empty() {
-            return Ok(());
-        }
-        let skip = remaining.min(samples.len() / count);
-        remaining -= skip;
-        consume(rate, count, &samples[skip * count..])
-    })?;
-    Ok(delay == 0 || packet_trim == trimmed_start)
-}
-
-/// Decode audio held in memory; `ext` is the file ending it would have ("opus").
-pub fn decode_bytes(data: Vec<u8>, ext: &str) -> Result<Pcm, String> {
-    decode_symphonia(Box::new(std::io::Cursor::new(data)), ext)
-}
-
-/// Several recordings of the same length and rate played at once: Songsterr's instrument stems back into a mix.
-pub fn mix(parts: &[&Pcm]) -> Option<Pcm> {
-    let first = parts.first()?;
-    let frames = parts.iter().map(|p| p.channels[0].len()).max()?;
-    let mut channels = vec![vec![0.0f32; frames]; 2];
-    for part in parts.iter().filter(|p| p.rate == first.rate) {
-        for (c, out) in channels.iter_mut().enumerate() {
-            let source = &part.channels[c.min(part.channels.len() - 1)];
-            for (o, x) in out.iter_mut().zip(source) {
-                *o += x;
-            }
-        }
-    }
-    Some(Pcm {
-        rate: first.rate,
-        channels,
-    })
-}
-
-impl Pcm {
-    /// The loudest sample, 0 to 1 and beyond when it would clip.
-    pub fn peak(&self) -> f32 {
-        self.channels
-            .iter()
-            .flatten()
-            .fold(0.0f32, |m, x| m.max(x.abs()))
-    }
-
-    pub fn scale(&mut self, gain: f32) {
-        self.channels.iter_mut().flatten().for_each(|x| *x *= gain);
-    }
-}
-
-/// Where a sound begins after at least 0.4 s of silence, and where the last sound ends, in seconds. Loudness is
-/// read in windows of a millisecond against the loudest one: under 0.2% is silence, and a start counts when
-/// the sound passes 2% within 30 ms. The start of the audio counts as after silence.
-pub fn sound_starts(pcm: &Pcm) -> (Vec<f64>, f64) {
-    let mut envelope = Envelope::new(pcm.rate);
-    envelope.push(&pcm.channels);
-    envelope.onsets()
 }
 
 struct Envelope {
@@ -428,6 +261,9 @@ impl Envelope {
         }
     }
 
+    /// Where a sound begins after at least 0.4 s of silence, and where the last sound ends, in seconds. Loudness is
+    /// read in windows of a millisecond against the loudest one: under 0.2% is silence, and a start counts when
+    /// the sound passes 2% within 30 ms. The start of the audio counts as after silence.
     fn onsets(self) -> (Vec<f64>, f64) {
         let Self {
             rate, hop, level, ..
@@ -457,24 +293,12 @@ fn onset_times(rate: u32, hop: usize, level: &[f32]) -> (Vec<f64>, f64) {
     (starts, last)
 }
 
-/// Decode an audio file. What the built-in decoders can't read (Opus, for one) goes through ffmpeg when it's
-/// installed.
-pub fn decode(path: &Path) -> Result<Pcm, String> {
-    let first = match decode_file(path) {
-        Ok(pcm) => return Ok(pcm),
-        Err(e) => e,
-    };
-    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let wav = fallback_wav(path, scratch.path(), &first)?;
-    decode_file(wav.path())
-}
-
 fn fallback_wav(
     path: &Path,
     scratch: &Path,
     first: &str,
 ) -> Result<tempfile::NamedTempFile, String> {
-    let Ok(mut ffmpeg) = tool("ffmpeg") else {
+    let Ok(mut ffmpeg) = host::tool("ffmpeg") else {
         return Err(format!("couldn't read the audio ({first})"));
     };
     let wav = tempfile::Builder::new()
@@ -499,218 +323,190 @@ fn fallback_wav(
 
 const ENCODE_BLOCK: usize = 1 << 16;
 
-fn ogg_encoder<W: Write>(
-    rate: u32,
-    count: usize,
-    out: W,
-) -> Result<vorbis_rs::VorbisEncoder<W>, String> {
-    let rate = NonZeroU32::new(rate).ok_or("no sample rate")?;
-    let count = u8::try_from(count)
-        .ok()
-        .and_then(NonZeroU8::new)
-        .ok_or("invalid channel count")?;
-    vorbis_rs::VorbisEncoderBuilder::new(rate, count, out)
-        .map_err(|e| e.to_string())?
-        .build()
-        .map_err(|e| e.to_string())
-}
-
-/// Ogg Vorbis at the encoder's default quality (about 160 kbit/s for stereo).
-pub fn encode_ogg(pcm: &Pcm) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut encoder = ogg_encoder(pcm.rate, pcm.channels.len(), &mut out)?;
-    let frames = pcm.channels[0].len();
-    let mut at = 0;
-    while at < frames {
-        let end = (at + ENCODE_BLOCK).min(frames);
-        let slices: Vec<&[f32]> = pcm.channels.iter().map(|c| &c[at..end]).collect();
-        encoder
-            .encode_audio_block(&slices)
-            .map_err(|e| e.to_string())?;
-        at = end;
-    }
-    encoder.finish().map_err(|e| e.to_string())?;
-    Ok(out)
-}
-
-struct OggBlocks {
-    encoder: vorbis_rs::VorbisEncoder<File>,
-    channels: Vec<Vec<f32>>,
-    rate: u32,
-    source_channels: usize,
+/// Ogg Vorbis at the encoder's default quality (about 160 kbit/s for stereo), given to the encoder in blocks of
+/// `ENCODE_BLOCK` frames.
+struct VorbisWriter<W: Write> {
+    encoder: vorbis_rs::VorbisEncoder<W>,
+    block: Vec<Vec<f32>>,
     frames: u64,
 }
 
-impl OggBlocks {
-    fn new(rate: u32, source_channels: usize, out: File) -> Result<Self, String> {
-        let count = source_channels.min(2);
+impl<W: Write> VorbisWriter<W> {
+    fn new(rate: u32, channels: usize, out: W) -> Result<Self, String> {
+        let rate = NonZeroU32::new(rate).ok_or("no sample rate")?;
+        let count = u8::try_from(channels)
+            .ok()
+            .and_then(NonZeroU8::new)
+            .ok_or("invalid channel count")?;
+        let encoder = vorbis_rs::VorbisEncoderBuilder::new(rate, count, out)
+            .map_err(|e| e.to_string())?
+            .build()
+            .map_err(|e| e.to_string())?;
         Ok(Self {
-            encoder: ogg_encoder(rate, count, out)?,
-            channels: (0..count)
+            encoder,
+            block: (0..channels)
                 .map(|_| Vec::with_capacity(ENCODE_BLOCK))
                 .collect(),
-            rate,
-            source_channels,
             frames: 0,
         })
     }
 
-    fn push(&mut self, rate: u32, count: usize, samples: &[f32]) -> Result<(), String> {
-        if rate != self.rate || count != self.source_channels {
-            return Err("audio format changed while decoding".into());
-        }
-        let mut frames = samples.chunks_exact(count);
-        self.frames += frames.len() as u64;
-        while frames.len() > 0 {
-            let take = ENCODE_BLOCK - self.channels[0].len();
-            for frame in frames.by_ref().take(take) {
-                for (channel, &sample) in self.channels.iter_mut().zip(frame) {
-                    channel.push(sample);
-                }
+    /// Interleaved frames of `count` channels, of which the writer keeps as many as it has.
+    fn push_interleaved(&mut self, count: usize, samples: &[f32]) -> Result<(), String> {
+        for frame in samples.chunks_exact(count) {
+            for (channel, &sample) in self.block.iter_mut().zip(frame) {
+                channel.push(sample);
             }
-            if self.channels[0].len() == ENCODE_BLOCK {
-                self.flush_block()?;
+            if self.block[0].len() == ENCODE_BLOCK {
+                self.flush()?;
             }
         }
+        self.frames += (samples.len() / count) as u64;
         Ok(())
     }
 
-    fn flush_block(&mut self) -> Result<(), String> {
-        let block: Vec<&[f32]> = self.channels.iter().map(Vec::as_slice).collect();
+    /// One slice of frames per channel, all of one length.
+    fn push(&mut self, channels: &[&[f32]]) -> Result<(), String> {
+        let frames = channels.first().map_or(0, |c| c.len());
+        let mut at = 0;
+        while at < frames {
+            let take = (ENCODE_BLOCK - self.block[0].len()).min(frames - at);
+            for (out, channel) in self.block.iter_mut().zip(channels) {
+                out.extend_from_slice(&channel[at..at + take]);
+            }
+            at += take;
+            if self.block[0].len() == ENCODE_BLOCK {
+                self.flush()?;
+            }
+        }
+        self.frames += frames as u64;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        let block: Vec<&[f32]> = self.block.iter().map(Vec::as_slice).collect();
         self.encoder
             .encode_audio_block(&block)
             .map_err(|e| e.to_string())?;
-        self.channels.iter_mut().for_each(Vec::clear);
+        self.block.iter_mut().for_each(Vec::clear);
         Ok(())
     }
 
-    fn finish(mut self) -> Result<f64, String> {
-        if !self.channels[0].is_empty() {
-            self.flush_block()?;
+    /// Encode what is left and end the stream: the output, and the frames written.
+    fn finish(mut self) -> Result<(W, u64), String> {
+        if !self.block[0].is_empty() {
+            self.flush()?;
         }
-        self.encoder.finish().map_err(|e| e.to_string())?;
-        Ok(self.frames as f64 / f64::from(self.rate))
+        let out = self.encoder.finish().map_err(|e| e.to_string())?;
+        Ok((out, self.frames))
     }
 }
 
-fn transcode_file(
-    path: &Path,
-    dest: &Path,
-    force_track_delay: bool,
-) -> Result<Option<f64>, String> {
-    let mut out = Some(File::create(dest).map_err(|e| e.to_string())?);
-    let mut blocks = None;
-    let matched = stream_pcm(path, force_track_delay, false, |rate, count, samples| {
-        if samples.is_empty() {
-            return Ok(());
-        }
-        let encoder = match &mut blocks {
-            Some(encoder) => encoder,
-            None => blocks.insert(OggBlocks::new(
-                rate,
-                count,
-                out.take().expect("encoder output"),
-            )?),
-        };
-        encoder.push(rate, count, samples)
-    })?;
-    if !matched {
-        return Ok(None);
-    }
-    blocks.ok_or("no audio decoded")?.finish().map(Some)
-}
-
+/// Decode a file into `dest` as Ogg Vorbis of at most two channels; the seconds it lasts.
 fn transcode(path: &Path, dest: &Path) -> Result<f64, String> {
-    if let Some(seconds) = transcode_file(path, dest, false)? {
-        return Ok(seconds);
+    let mut stream = PcmStream::open_file(path)?;
+    let mut writer = None;
+    while stream.advance()? {
+        let (rate, count) = stream.spec();
+        let writer = match &mut writer {
+            Some(writer) => writer,
+            None => {
+                let out = File::create(dest).map_err(|e| e.to_string())?;
+                writer.insert(VorbisWriter::new(rate, count.min(2), out)?)
+            }
+        };
+        writer.push_interleaved(count, stream.frames())?;
     }
-    // A damaged packet can declare a trim without producing samples.
-    transcode_file(path, dest, true)?.ok_or_else(|| "audio delay changed while decoding".into())
+    let (_, frames) = writer.ok_or("no audio decoded")?.finish()?;
+    Ok(frames as f64 / f64::from(stream.spec().0))
 }
 
-#[derive(Default)]
-struct Impulses {
-    frames: u64,
-    first: Option<u64>,
-    last: Option<u64>,
-    peak: f32,
-}
-
-impl Impulses {
-    fn push(&mut self, channels: usize, samples: &[f32]) {
-        for frame in samples.chunks_exact(channels) {
-            let index = self.frames;
-            self.frames += 1;
-            let peak = frame.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
-            if peak < 0.1 {
-                continue;
+/// The checksum Ogg pages carry: CRC-32 with the polynomial 0x04c11db7, unreflected, from zero.
+fn ogg_crc(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut r = (i as u32) << 24;
+            let mut bit = 0;
+            while bit < 8 {
+                r = if r & 0x8000_0000 == 0 {
+                    r << 1
+                } else {
+                    (r << 1) ^ 0x04c1_1db7
+                };
+                bit += 1;
             }
-            if self.last.is_none_or(|last| index - last > 4096) {
-                self.first = self.first.or(self.last);
-                self.last = Some(index);
-                self.peak = peak;
-            } else if peak > self.peak {
-                self.last = Some(index);
-                self.peak = peak;
-            }
+            table[i] = r;
+            i += 1;
         }
-    }
-
-    fn positions(&self) -> (u64, Option<u64>, Option<u64>) {
-        (self.frames, self.first.or(self.last), self.last)
-    }
+        table
+    };
+    bytes.iter().fold(0, |crc, &b| {
+        (crc << 8) ^ TABLE[usize::from((crc >> 24) as u8 ^ b)]
+    })
 }
 
-fn vorbis_track(path: &Path) -> Option<Track> {
-    let format = probe_file(path).ok()?;
-    let [track] = format.tracks() else {
+/// Copy an Ogg file page by page while it holds one whole stream: one serial number, its first page marked as the
+/// start and its last as the end, nothing after that, and every page complete with a matching checksum.
+fn copy_ogg_pages(from: &mut impl BufRead, to: &mut impl Write) -> Option<()> {
+    let (mut serial, mut ended) = (None, false);
+    while !from.fill_buf().ok()?.is_empty() {
+        let mut page = vec![0; 27];
+        from.read_exact(&mut page).ok()?;
+        let this = u32::from_le_bytes([page[14], page[15], page[16], page[17]]);
+        let starts = page[5] & 0x02 != 0;
+        if ended
+            || !page.starts_with(b"OggS")
+            || page[4] != 0
+            || starts != serial.is_none()
+            || *serial.get_or_insert(this) != this
+        {
+            return None;
+        }
+        ended = page[5] & 0x04 != 0;
+        let body_at = 27 + usize::from(page[26]);
+        page.resize(body_at, 0);
+        from.read_exact(&mut page[27..]).ok()?;
+        let body: usize = page[27..].iter().map(|&n| usize::from(n)).sum();
+        page.resize(body_at + body, 0);
+        from.read_exact(&mut page[body_at..]).ok()?;
+        let stored = u32::from_le_bytes([page[22], page[23], page[24], page[25]]);
+        page[22..26].fill(0);
+        if ogg_crc(&page) != stored {
+            return None;
+        }
+        page[22..26].copy_from_slice(&stored.to_le_bytes());
+        to.write_all(&page).ok()?;
+    }
+    ended.then_some(())
+}
+
+/// Copy an Ogg Vorbis file as it is when every reader plays it alike: one whole stream of one Vorbis track with one
+/// or two channels, which decodes to the end without an error and has no lead-in to cut. The seconds it lasts.
+fn copy_vorbis(path: &Path, file: &mut tempfile::NamedTempFile) -> Option<f64> {
+    let mut out = io::BufWriter::new(file.as_file_mut());
+    copy_ogg_pages(&mut BufReader::new(File::open(path).ok()?), &mut out)?;
+    out.flush().ok()?;
+    drop(out);
+    let mut stream = PcmStream::open_file(file.path()).ok()?;
+    let [track] = stream.format.tracks() else {
         return None;
     };
     let params = track_params(track).ok()?;
-    let channels = params.channels.as_ref()?.count();
-    (format.format_info().format == FORMAT_ID_OGG
-        && params.codec == CODEC_ID_VORBIS
-        && (1..=2).contains(&channels))
-    .then(|| track.clone())
-}
-
-fn verified_vorbis_duration(path: &Path, serial: u32) -> Option<f64> {
-    use lewton::{inside_ogg::OggStreamReader, samples::InterleavedSamples};
-
-    let mut packets = ogg::reading::PacketReader::new(BufReader::new(File::open(path).ok()?));
-    let (mut started, mut ended) = (false, false);
-    while let Some(packet) = packets.read_packet().ok()? {
-        let first = !started;
-        if packet.stream_serial() != serial || ended || packet.first_in_stream() != first {
-            return None;
-        }
-        started = true;
-        ended = packet.last_in_stream();
-    }
-    if !ended {
+    if stream.format.format_info().format != FORMAT_ID_OGG
+        || params.codec != CODEC_ID_VORBIS
+        || !(1..=2).contains(&params.channels.as_ref()?.count())
+    {
         return None;
     }
-    let mut player = OggStreamReader::new(BufReader::new(File::open(path).ok()?)).ok()?;
-    let rate = player.ident_hdr.audio_sample_rate;
-    let count = usize::from(player.ident_hdr.audio_channels);
-    let mut native = Impulses::default();
-    while let Some(block) = player
-        .read_dec_packet_generic::<InterleavedSamples<f32>>()
-        .ok()?
-    {
-        native.push(count, &block.samples);
+    let mut frames = 0;
+    while stream.advance().ok()? {
+        frames += stream.frames().len() / stream.spec().1;
     }
-    let mut tabpak = Impulses::default();
-    let matched = stream_pcm(path, false, true, |decoded_rate, decoded_count, samples| {
-        if (rate, count) != (decoded_rate, decoded_count) {
-            return Err("Vorbis decoder format mismatch".into());
-        }
-        tabpak.push(count, samples);
-        Ok(())
-    })
-    .ok()?;
-    (matched && native.frames > 0 && native.positions() == tabpak.positions())
-        .then(|| native.frames as f64 / f64::from(rate))
+    // A reader that ignores the lead-in would start the song late.
+    (!stream.trimmed && stream.track.delay.unwrap_or(0) == 0)
+        .then(|| frames as f64 / f64::from(stream.spec().0))
 }
 
 pub(crate) struct PackAudio {
@@ -718,6 +514,8 @@ pub(crate) struct PackAudio {
     pub seconds: f64,
 }
 
+/// The audio as the pack's Ogg Vorbis: a clean Ogg Vorbis file as it is, anything else transcoded, through ffmpeg
+/// when the built-in decoders fail on it.
 pub(crate) fn prepare_for_pack(path: &Path, scratch: &Path) -> Result<PackAudio, String> {
     let mut file = tempfile::Builder::new()
         .suffix(".ogg")
@@ -725,15 +523,9 @@ pub(crate) fn prepare_for_pack(path: &Path, scratch: &Path) -> Result<PackAudio,
         .map_err(|e| e.to_string())?;
     let ext = extension(path);
     if (ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga"))
-        && vorbis_track(path).is_some()
+        && let Some(seconds) = copy_vorbis(path, &mut file)
     {
-        io::copy(&mut File::open(path).map_err(|e| e.to_string())?, &mut file)
-            .map_err(|e| e.to_string())?;
-        if let Some(seconds) = vorbis_track(file.path())
-            .and_then(|track| verified_vorbis_duration(file.path(), track.id))
-        {
-            return Ok(PackAudio { file, seconds });
-        }
+        return Ok(PackAudio { file, seconds });
     }
     let seconds = match transcode(path, file.path()) {
         Ok(seconds) => seconds,
@@ -745,138 +537,95 @@ pub(crate) fn prepare_for_pack(path: &Path, scratch: &Path) -> Result<PackAudio,
     Ok(PackAudio { file, seconds })
 }
 
-/// The video's thumbnail cut to a square JPEG; a song without a cover is fine.
-pub fn cover(video_id: &str) -> Option<Vec<u8>> {
-    cover_with(video_id, &http_get)
+/// Decoded audio, one buffer per channel.
+#[cfg(test)]
+pub(crate) struct Pcm {
+    pub rate: u32,
+    pub channels: Vec<Vec<f32>>,
 }
 
-pub(crate) fn cover_with(
-    video_id: &str,
-    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
-) -> Option<Vec<u8>> {
-    validate_video_id(video_id).ok()?;
-    let raw = get(&format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")).ok()?;
-    square_jpeg(&raw, 600)
+/// Decode audio held in memory; `ext` is the file ending it would have ("ogg").
+#[cfg(test)]
+pub(crate) fn decode_bytes(data: Vec<u8>, ext: &str) -> Result<Pcm, String> {
+    let mut stream = PcmStream::open(Box::new(io::Cursor::new(data)), ext)?;
+    let mut channels = Vec::new();
+    while stream.advance()? {
+        let count = stream.spec().1;
+        channels.resize(count.min(2), Vec::new());
+        for frame in stream.frames().chunks_exact(count) {
+            for (channel, &sample) in channels.iter_mut().zip(frame) {
+                channel.push(sample);
+            }
+        }
+    }
+    Ok(Pcm {
+        rate: stream.spec().0,
+        channels,
+    })
 }
 
-pub fn square_jpeg(raw: &[u8], side: u32) -> Option<Vec<u8>> {
-    let img = image::load_from_memory(raw).ok()?;
-    let edge = img.width().min(img.height());
-    let cut = img.crop_imm(
-        (img.width() - edge) / 2,
-        (img.height() - edge) / 2,
-        edge,
-        edge,
-    );
-    let sized = cut
-        .resize_exact(side, side, image::imageops::FilterType::Lanczos3)
-        .to_rgb8();
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88)
-        .encode_image(&sized)
-        .ok()?;
-    Some(out)
-}
-
-/// Read a whole file that must fit in memory (a cover picture, a downloaded tab).
-pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    let mut data = Vec::new();
-    File::open(path)
-        .and_then(|mut f| f.read_to_end(&mut data))
-        .map_err(|e| e.to_string())?;
-    Ok(data)
+#[cfg(test)]
+pub(crate) fn encode_ogg(pcm: &Pcm) -> Result<Vec<u8>, String> {
+    let mut writer = VorbisWriter::new(pcm.rate, pcm.channels.len(), Vec::new())?;
+    let channels: Vec<&[f32]> = pcm.channels.iter().map(Vec::as_slice).collect();
+    writer.push(&channels)?;
+    Ok(writer.finish()?.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn video_id_is_eleven_url_safe_ascii_characters() {
-        for id in ["abcXYZ01234", "-_-_-_-_-_-", "a1B2c3D4e5F"] {
-            assert_eq!(validate_video_id(id), Ok(id));
+    /// Where `channels` start to sound, pushed into an envelope `chunk` frames at a time.
+    fn onsets(rate: u32, channels: &[Vec<f32>], chunk: usize) -> (Vec<f64>, f64) {
+        let mut envelope = Envelope::new(rate);
+        let frames = channels[0].len();
+        for start in (0..frames).step_by(chunk) {
+            let end = (start + chunk).min(frames);
+            let block: Vec<Vec<f32>> = channels.iter().map(|c| c[start..end].to_vec()).collect();
+            envelope.push(&block);
         }
-        for id in [
-            "",
-            "abcXYZ0123",
-            "abcXYZ012345",
-            "abc/XYZ0123",
-            "../../../..",
-            "..abcXYZ012",
-            "%(ext)s0123",
-            "abc%2FXYZ01",
-            "abc&XYZ0123",
-            "abc?XYZ0123",
-            "abc XYZ0123",
-            "abcXYZ0123\n",
-            "\tabcXYZ0123",
-            "ąbcXYZ0123",
-            "ąbcXYZ01234",
-        ] {
-            assert!(validate_video_id(id).is_err(), "{id:?}");
-        }
-    }
-
-    #[test]
-    fn a_bad_video_id_reaches_neither_yt_dlp_nor_a_url() {
-        let get = |url: &str| -> Result<Vec<u8>, String> { panic!("unexpected request: {url}") };
-        assert!(cover_with("../../../..", &get).is_none());
-        assert!(
-            download("%(ext)s0123", Path::new("."), &mut |_| {})
-                .unwrap_err()
-                .contains("YouTube video ID")
-        );
+        envelope.onsets()
     }
 
     #[test]
     fn onset_uses_final_peak_and_exact_gap_and_lookahead_windows() {
-        let rate = 8777;
-        let hop = 8;
-        let edge = ENCODE_BLOCK / hop;
-        let mut mono = vec![0.0; (edge + 861) * hop + 7];
+        // windows of 8 frames at 8777 Hz; the loud last partial window is never read
+        let mut mono = vec![0.0; 9053 * 8 + 7];
         for (window, level) in [
             (0, 0.01),
             (1, 0.015),
             (2, 0.001),
             (401, 0.5),
             (802, 0.5),
-            (edge - 29, 0.01),
-            (edge, 0.5),
-            (edge + 401, 0.01),
-            (edge + 430 - 1, 1.0),
-            (edge + 830, 0.01),
-            (edge + 860, 0.5),
+            (8163, 0.01),
+            (8192, 0.5),
+            (8593, 0.01),
+            (8621, 1.0),
+            (9022, 0.01),
+            (9052, 0.5),
         ] {
-            mono[window * hop..(window + 1) * hop].fill(level);
+            mono[window * 8..(window + 1) * 8].fill(level);
         }
-        mono[(edge + 861) * hop..].fill(200.0);
-        let at = |window: usize| (window * hop) as f64 / f64::from(rate);
-        let expected = (vec![at(802), at(edge - 29), at(edge + 401)], at(edge + 861));
-        let pcm = Pcm {
-            rate,
-            channels: vec![mono],
-        };
-        assert_eq!(sound_starts(&pcm), expected);
-        let mut envelope = Envelope::new(rate);
-        for block in pcm.channels[0].chunks(ENCODE_BLOCK - 3) {
-            envelope.push(&[block.to_vec()]);
-        }
-        assert_eq!(envelope.onsets(), expected);
+        mono[9053 * 8..].fill(200.0);
+        let expected = (
+            vec![0.7310014811438988, 7.4403554745357185, 7.832288936994417],
+            8.251566594508374,
+        );
+        let channels = [mono];
+        assert_eq!(onsets(8777, &channels, channels[0].len()), expected);
+        assert_eq!(onsets(8777, &channels, 65533), expected);
     }
 
     #[test]
     fn opposite_phase_stereo_has_no_onsets() {
-        let pcm = Pcm {
-            rate: 8000,
-            channels: vec![vec![0.8; 8000], vec![-0.8; 8000]],
-        };
-        assert_eq!(sound_starts(&pcm), (vec![], 0.0));
+        let channels = [vec![0.8; 8000], vec![-0.8; 8000]];
+        assert_eq!(onsets(8000, &channels, 8000), (vec![], 0.0));
     }
 
     #[test]
     fn sound_starts_are_found_after_silence() {
         // half a second of silence, a tone, a short gap the ear would not call silence, a tone, silence, a tone
-        let rate = 8000;
         let mut mono = vec![0.0f32; 12000];
         let tone = |mono: &mut Vec<f32>, from: usize, to: usize| {
             (from..to).for_each(|i| mono[i] = if i % 8 < 4 { 0.5 } else { -0.5 })
@@ -884,22 +633,39 @@ mod tests {
         tone(&mut mono, 4000, 4800);
         tone(&mut mono, 5600, 6400);
         tone(&mut mono, 10400, 11200);
-        let (starts, last) = sound_starts(&Pcm {
-            rate,
-            channels: vec![mono.clone(), mono],
-        });
-        assert_eq!((starts, last), (vec![0.5, 1.3], 1.4));
+        assert_eq!(
+            onsets(8000, &[mono.clone(), mono], 12000),
+            (vec![0.5, 1.3], 1.4)
+        );
     }
 
     #[test]
-    fn a_square_cover_from_a_wide_thumbnail() {
-        let wide = image::RgbImage::from_pixel(48, 36, image::Rgb([200, 40, 40]));
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgb8(wide)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let jpeg = square_jpeg(&png, 32).unwrap();
-        let back = image::load_from_memory(&jpeg).unwrap();
-        assert_eq!((back.width(), back.height()), (32, 32));
+    fn a_vorbis_file_is_copied_only_when_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = include_bytes!("../tests/fixtures/copy.ogg");
+        let whole = dir.path().join("whole.ogg");
+        std::fs::write(&whole, source).unwrap();
+        let copied = prepare_for_pack(&whole, dir.path()).unwrap();
+        assert_eq!(std::fs::read(copied.file.path()).unwrap(), source);
+        // the same pages without the end-of-stream mark on the last one
+        let mut unended = source.to_vec();
+        let (mut last, mut next) = (0, 0);
+        while next < unended.len() {
+            last = next;
+            let body_at = last + 27 + usize::from(unended[last + 26]);
+            let body: usize = unended[last + 27..body_at]
+                .iter()
+                .map(|&n| usize::from(n))
+                .sum();
+            next = body_at + body;
+        }
+        unended[last + 5] &= !0x04;
+        unended[last + 22..last + 26].fill(0);
+        let crc = ogg_crc(&unended[last..]);
+        unended[last + 22..last + 26].copy_from_slice(&crc.to_le_bytes());
+        let path = dir.path().join("unended.ogg");
+        std::fs::write(&path, &unended).unwrap();
+        let transcoded = prepare_for_pack(&path, dir.path()).unwrap();
+        assert_ne!(std::fs::read(transcoded.file.path()).unwrap(), unended);
     }
 }

@@ -5,8 +5,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::chart;
-use crate::songsterr;
+use crate::domain::{Kind, TabTrack};
+use crate::error::Error;
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -22,14 +22,7 @@ pub(crate) struct Score {
 pub(crate) struct Track {
     pub id: usize,
     pub name: String,
-    pub data: Value,
-}
-
-pub(crate) fn has_fretted_instrument(track: &Value) -> bool {
-    let program = track["instrumentId"].as_i64().unwrap_or(-1);
-    !track["isVocalTrack"].as_bool().unwrap_or(false)
-        && !track["isEmpty"].as_bool().unwrap_or(false)
-        && (songsterr::is_bass_program(program) || songsterr::is_guitar_program(program))
+    pub tab: TabTrack,
 }
 
 fn required_text(value: &Value, key: &str) -> Result<String, String> {
@@ -40,35 +33,48 @@ fn required_text(value: &Value, key: &str) -> Result<String, String> {
 }
 
 impl Score {
-    pub fn read(path: &Path) -> Result<Self, String> {
+    pub fn read(path: &Path) -> Result<Self, Error> {
         let mut bytes = Vec::new();
         File::open(path)
             .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
             .map_err(|e| {
-                format!("That score file didn't open ({e}). Check the path and try again.")
+                Error::new(
+                    format!("That score file didn't open ({e})."),
+                    "Check the path and try again.",
+                )
             })?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err("The score file is larger than 64 MiB. Use a smaller score.".into());
+            return Err(Error::new(
+                "The score file is larger than 64 MiB.",
+                "Use a smaller score.",
+            ));
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
-            format!("That score file has invalid JSON ({e}). Check the file and try again.")
+            Error::new(
+                format!("That score file has invalid JSON ({e})."),
+                "Check the file and try again.",
+            )
         })?;
         if value["tabpak_score"].as_u64() != Some(1) {
-            return Err(
-                "This score version isn't supported. Use a score with tabpak_score set to 1."
-                    .into(),
-            );
+            return Err(Error::new(
+                "This score version isn't supported.",
+                "Use a score with tabpak_score set to 1.",
+            ));
         }
         if value["timing"].as_str() != Some("songsterr") {
-            return Err(
-                "This score's timing isn't supported. Use a score with songsterr timing.".into(),
-            );
+            return Err(Error::new(
+                "This score's timing isn't supported.",
+                "Use a score with songsterr timing.",
+            ));
         }
         if value["provenance"]["source"].as_str() != Some("file") {
-            return Err("This score needs file provenance. Set provenance.source to file.".into());
+            return Err(Error::new(
+                "This score needs file provenance.",
+                "Set provenance.source to file.",
+            ));
         }
 
-        Self::from_file(value).map_err(|e| format!("{e} Check the score file and try again."))
+        Self::from_file(value).map_err(|e| Error::new(e, "Check the score file and try again."))
     }
 
     fn from_file(mut value: Value) -> Result<Self, String> {
@@ -90,33 +96,15 @@ impl Score {
                 return Err(format!("Track id {id} appears more than once."));
             }
             let name = required_text(track, "name")?;
-            let mut data = track["data"].take();
+            let data = track["data"].take();
             if !data.is_object() {
                 return Err(format!("Track {id} needs a data object."));
             }
-            if !has_fretted_instrument(&data) {
+            let Some(kind) = Kind::of_track(&data) else {
                 continue;
-            }
-            let tuning = data["tuning"].as_array().filter(|tuning| {
-                tuning
-                    .iter()
-                    .all(|note| note.as_u64().is_some_and(|n| n <= 127))
-            });
-            let strings = tuning
-                .map(Vec::len)
-                .filter(|count| (4..=8).contains(count))
-                .ok_or_else(|| format!("Track {id} needs a tuning for 4 to 8 strings."))?;
-            if let Some(declared) = data.get("strings")
-                && declared.as_u64() != Some(strings as u64)
-            {
-                return Err(format!(
-                    "Track {id} has a string count that doesn't match its tuning."
-                ));
-            }
-            data["strings"] = Value::from(strings);
-            chart::validate_score_numbers(&mut data)
-                .map_err(|error| format!("Track {id} {error}"))?;
-            fretted.push(Track { id, name, data });
+            };
+            let tab = TabTrack::new(kind, data).map_err(|error| format!("Track {id} {error}"))?;
+            fretted.push(Track { id, name, tab });
         }
         let sync = value
             .get("sync")

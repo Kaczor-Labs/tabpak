@@ -4,7 +4,8 @@
 //! converter changed.
 
 use serde_json::Value;
-use tabpak::chart;
+use tabpak::chart::{self, Chart, TimingGrid};
+use tabpak::domain::{Kind, TabTrack};
 
 /// Songsterr's times are kept to the millisecond.
 const TOLERANCE: f64 = 0.0015;
@@ -30,29 +31,23 @@ fn timing_matches_songsterrs_player_on_the_golden_tabs() {
     for (number, line) in lines.iter().enumerate() {
         let case: Value = serde_json::from_str(line).expect("a golden line is JSON");
         let tab = &case["tab"];
-        let order = chart::unroll(tab);
+        let kind = Kind::of_track(tab).expect("a golden tab is a guitar or bass track");
+        let track = TabTrack::new(kind, tab.clone()).expect("a golden tab is well formed");
+        let grid = TimingGrid::of(&track).unwrap();
         let want_order: Vec<usize> = case["order"]
             .as_array()
             .expect("a list")
             .iter()
             .map(|x| x.as_u64().expect("a number") as usize)
             .collect();
-        if order != want_order {
+        if grid.order != want_order {
             wrong.push(format!("line {}: play order", number + 1));
             continue;
         }
-        let nominal: Vec<f64> = chart::walk(tab, &order)
+        let (starts, _) = chart::slot_times(&grid.nominal(), &[]);
+        let times = Chart::build(&track, &grid, &starts, "Guitar")
             .unwrap()
-            .iter()
-            .map(|slot| slot.seconds)
-            .collect();
-        let (starts, _) = chart::slot_times(&nominal, &[]);
-        let (built, _) = chart::build_chart(tab, &starts, "Guitar").unwrap();
-        let times: Vec<f64> = ["notes", "chords"]
-            .iter()
-            .flat_map(|k| built[*k].as_array().expect("a list"))
-            .map(|n| n["t"].as_f64().expect("a time"))
-            .collect();
+            .event_times();
         let (want_starts, want_notes) = (floats(&case["starts"]), floats(&case["notes"]));
         if starts.len() != want_starts.len()
             || starts

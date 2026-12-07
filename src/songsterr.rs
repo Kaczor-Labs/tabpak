@@ -1,73 +1,45 @@
-//! Songsterr's public endpoints: search, a song's tracks, each track's notes, and the per-measure sync points it
-//! keeps for YouTube videos of the song.
-
-use std::io::Read;
-use std::sync::OnceLock;
-use std::time::Duration;
+//! Songsterr's public endpoints and what their JSON means: search, a song's listing and tracks, the videos
+//! synced to it with one time per played measure, and its own sound.
 
 use serde_json::Value;
 
+use crate::domain::{Kind, Video, VideoId, has_chartable_tuning};
+use crate::error::Error;
+use crate::http::{HttpError, Transport};
+
 const API: &str = "https://www.songsterr.com/api";
 const TAB_CDN: &str = "https://dqsljvtekg760.cloudfront.net";
-const MAX_BODY: u64 = 64 * 1024 * 1024;
+const SOUND_CDN: &str = "https://audio4-1.songsterr.com";
 
-/// General MIDI programs: guitars 24-31, basses 32-39.
-pub fn is_bass_program(program: i64) -> bool {
-    (32..40).contains(&program)
+/// Songsterr didn't answer: the one way tabpak says so.
+pub fn unreachable(why: impl std::fmt::Display) -> Error {
+    Error::new(
+        format!("Songsterr didn't answer ({why})."),
+        "Check the connection and try again.",
+    )
 }
 
-pub fn is_guitar_program(program: i64) -> bool {
-    (24..32).contains(&program)
-}
-
-pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    let agent = AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_global(Some(Duration::from_secs(120)))
-            .user_agent("Mozilla/5.0")
-            .max_idle_connections_per_host(4)
-            .build()
-            .into()
-    });
-    let resp = agent.get(url).call().map_err(|e| match e {
-        ureq::Error::StatusCode(404) => "not found".to_string(),
-        e => e.to_string(),
-    })?;
-    let mut data = Vec::new();
-    resp.into_body()
-        .into_with_config()
-        .limit(MAX_BODY)
-        .reader()
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    if data.starts_with(&[0x1f, 0x8b]) {
-        let mut decoder = flate2::read::GzDecoder::new(&data[..]);
-        let mut plain = Vec::new();
-        decoder
-            .by_ref()
-            .take(MAX_BODY)
-            .read_to_end(&mut plain)
-            .map_err(|e| e.to_string())?;
-        if plain.len() as u64 == MAX_BODY && decoder.read(&mut [0]).map_err(|e| e.to_string())? != 0
-        {
-            return Err(ureq::Error::BodyExceedsLimit(MAX_BODY).to_string());
-        }
-        return Ok(plain);
+/// A failed request for a song, as the player reads it.
+pub(crate) fn load_error(error: HttpError) -> Error {
+    match error {
+        HttpError::NotFound => Error::new(
+            "Songsterr has no tab at this link.",
+            "Check the link and try again.",
+        ),
+        HttpError::Forbidden => Error::new(
+            "Songsterr denied access (403).",
+            "Open the tab on Songsterr to check access.",
+        ),
+        other => unreachable(other),
     }
-    Ok(data)
 }
 
-fn get_json(url: &str) -> Result<Value, String> {
-    get_json_with(url, &http_get)
-}
-
-fn get_json_with(
+fn get_json(
+    net: &dyn Transport,
     url: &str,
-    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
-) -> Result<Value, String> {
-    serde_json::from_slice(&get(url)?).map_err(|e| e.to_string())
+    failed: fn(HttpError) -> Error,
+) -> Result<Value, Error> {
+    serde_json::from_slice(&net.get(url).map_err(failed)?).map_err(unreachable)
 }
 
 /// The song id in a Songsterr link (`...-tab-s403656`, `...-s403656t4`) or a bare number.
@@ -95,13 +67,13 @@ pub fn song_id_of(text: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// "bass" or "guitar" when the link names the instrument (`...-bass-tab-s403656`).
-pub fn instrument_in_link(text: &str) -> Option<&'static str> {
+/// The instrument a link names (`...-bass-tab-s403656`). A plain tab link counts as a guitar one.
+pub fn instrument_in_link(text: &str) -> Option<Kind> {
     let t = text.to_lowercase();
     if t.contains("-bass-tab-") {
-        Some("bass")
+        Some(Kind::Bass)
     } else if t.contains("-guitar-tab-") || t.contains("-tab-s") {
-        Some("guitar")
+        Some(Kind::Guitar)
     } else {
         None
     }
@@ -116,7 +88,7 @@ pub struct SearchHit {
     pub has_guitar: bool,
 }
 
-pub fn search(pattern: &str) -> Result<Vec<SearchHit>, String> {
+pub fn search(pattern: &str, net: &dyn Transport) -> Result<Vec<SearchHit>, Error> {
     let mut query = String::new();
     for b in pattern.trim().bytes() {
         match b {
@@ -126,70 +98,138 @@ pub fn search(pattern: &str) -> Result<Vec<SearchHit>, String> {
             _ => query.push_str(&format!("%{b:02X}")),
         }
     }
-    let found = get_json(&format!("{API}/songs?size=12&pattern={query}"))?;
+    let found = get_json(
+        net,
+        &format!("{API}/songs?size=12&pattern={query}"),
+        unreachable,
+    )?;
     let empty = Vec::new();
     Ok(found
         .as_array()
         .unwrap_or(&empty)
         .iter()
         .filter_map(|s| {
-            let programs: Vec<i64> = s["tracks"]
+            let kinds: Vec<Option<Kind>> = s["tracks"]
                 .as_array()?
                 .iter()
-                .map(|t| t["instrumentId"].as_i64().unwrap_or(-1))
+                .map(|t| Kind::of_program(t["instrumentId"].as_i64().unwrap_or(-1)))
                 .collect();
             Some(SearchHit {
                 song_id: s["songId"].as_u64()?,
                 artist: s["artist"].as_str()?.to_string(),
                 title: s["title"].as_str()?.to_string(),
-                has_bass: programs.iter().any(|p| is_bass_program(*p)),
-                has_guitar: programs.iter().any(|p| is_guitar_program(*p)),
+                has_bass: kinds.contains(&Some(Kind::Bass)),
+                has_guitar: kinds.contains(&Some(Kind::Guitar)),
             })
         })
         .filter(|h| h.has_bass || h.has_guitar)
         .collect())
 }
 
-pub fn meta(song_id: u64) -> Result<Value, String> {
-    meta_with(song_id, &http_get)
+/// A song's listing: its name, its tracks and its own sound.
+pub(crate) struct Meta {
+    pub revision: Option<i64>,
+    pub title: String,
+    pub artist: String,
+    pub transcriber: String,
+    pub tracks: Vec<Listed>,
+    /// The hash of Songsterr's own sound, when it has one.
+    pub synth: Option<String>,
 }
 
-pub(crate) fn meta_with(
-    song_id: u64,
-    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
-) -> Result<Value, String> {
-    get_json_with(&format!("{API}/meta/{song_id}"), get)
+/// A track in a song's listing.
+pub(crate) struct Listed {
+    pub name: String,
+    pub instrument: String,
+    /// Set when tabpak can chart the track.
+    pub kind: Option<Kind>,
+    /// Songsterr's own sound has a stem for the track.
+    pub sounding: bool,
 }
 
-pub fn track(meta: &Value, index: usize) -> Result<Value, String> {
-    track_with(meta, index, &http_get)
+impl Meta {
+    pub(crate) fn parse(meta: &Value) -> Meta {
+        let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+        Meta {
+            revision: meta["revisionId"].as_i64(),
+            title: meta["title"].as_str().unwrap_or("Untitled").to_string(),
+            artist: meta["artist"]
+                .as_str()
+                .unwrap_or("Unknown artist")
+                .to_string(),
+            transcriber: meta["author"]["name"]
+                .as_str()
+                .unwrap_or("Songsterr")
+                .to_string(),
+            tracks: meta["tracks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| Listed {
+                    name: text(&t["name"]),
+                    instrument: text(&t["instrument"]),
+                    kind: Kind::of_track(t).filter(|_| has_chartable_tuning(t)),
+                    sounding: !t["isEmpty"].as_bool().unwrap_or(false),
+                })
+                .collect(),
+            synth: meta["audios"]["current"]["hash"]
+                .as_str()
+                .or(meta["audioV4"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
 }
 
-pub(crate) fn track_with(
-    meta: &Value,
-    index: usize,
-    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
-) -> Result<Value, String> {
+pub(crate) fn meta(song_id: u64, net: &dyn Transport) -> Result<Value, Error> {
+    get_json(net, &format!("{API}/meta/{song_id}"), load_error)
+}
+
+/// One track's notes.
+pub(crate) fn track(meta: &Value, index: usize, net: &dyn Transport) -> Result<Value, Error> {
     let (song, rev, image) = (
         &meta["songId"],
         &meta["revisionId"],
         meta["image"].as_str().unwrap_or(""),
     );
-    get_json_with(&format!("{TAB_CDN}/{song}/{rev}/{image}/{index}.json"), get)
+    get_json(
+        net,
+        &format!("{TAB_CDN}/{song}/{rev}/{image}/{index}.json"),
+        load_error,
+    )
 }
 
-/// The videos Songsterr has synced to this revision, each with one time per played measure.
-pub fn videos(meta: &Value) -> Result<Vec<Value>, String> {
-    videos_with(meta, &http_get)
-}
-
-pub(crate) fn videos_with(
-    meta: &Value,
-    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
-) -> Result<Vec<Value>, String> {
+/// The videos Songsterr has synced to this revision, as it lists them: none when it has no list.
+pub(crate) fn video_list(meta: &Value, net: &dyn Transport) -> Result<Vec<Value>, Error> {
     let (song, rev) = (&meta["songId"], &meta["revisionId"]);
-    let list = get_json_with(&format!("{API}/video-points/{song}/{rev}/list"), get)?;
+    let body = match net.get(&format!("{API}/video-points/{song}/{rev}/list")) {
+        Err(HttpError::NotFound) => return Ok(Vec::new()),
+        other => other.map_err(unreachable)?,
+    };
+    let list: Value = serde_json::from_slice(&body).map_err(unreachable)?;
     Ok(list.as_array().cloned().unwrap_or_default())
+}
+
+/// The finished videos of a list, with a usable ID.
+pub(crate) fn videos(list: &[Value]) -> Vec<Video> {
+    list.iter()
+        .filter(|v| v["status"].as_str().unwrap_or("done") == "done")
+        .filter_map(|v| {
+            Some(Video {
+                id: VideoId::parse(v["videoId"].as_str()?).ok()?,
+                feature: v["feature"].as_str().map(str::to_string),
+                points: v["points"]
+                    .as_array()
+                    .map(|p| p.iter().filter_map(Value::as_f64).collect())
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Where Songsterr keeps one track's stem of its own sound.
+pub(crate) fn stem_url(song_id: u64, revision: i64, hash: &str, track: usize) -> String {
+    format!("{SOUND_CDN}/{song_id}/{revision}/{hash}/100/s/{track}.opus")
 }
 
 #[cfg(test)]
@@ -215,12 +255,29 @@ mod tests {
     fn instrument_from_link() {
         assert_eq!(
             instrument_in_link("https://www.songsterr.com/a/wsa/x-bass-tab-s1"),
-            Some("bass")
+            Some(Kind::Bass)
         );
         assert_eq!(
             instrument_in_link("https://www.songsterr.com/a/wsa/x-tab-s1"),
-            Some("guitar")
+            Some(Kind::Guitar)
         );
         assert_eq!(instrument_in_link("403656"), None);
+    }
+
+    #[test]
+    fn failed_requests_say_what_to_do() {
+        let text = |error| load_error(error).to_string();
+        assert_eq!(
+            text(HttpError::Forbidden),
+            "Songsterr denied access (403). Open the tab on Songsterr to check access."
+        );
+        assert_eq!(
+            text(HttpError::NotFound),
+            "Songsterr has no tab at this link. Check the link and try again."
+        );
+        assert_eq!(
+            text(HttpError::Status(500)),
+            "Songsterr didn't answer (http status: 500). Check the connection and try again."
+        );
     }
 }
