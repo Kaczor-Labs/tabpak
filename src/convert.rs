@@ -9,10 +9,7 @@ use std::sync::mpsc;
 
 use serde_json::Value;
 
-use crate::audio::{
-    self, DownloadError,
-    stems::{MixError, Processing},
-};
+use crate::audio::{self, DownloadError, stems::MixError};
 use crate::chart::{self, Chart};
 use crate::cover;
 use crate::domain::{Kind, Offset, TabTrack, Video, VideoId};
@@ -410,13 +407,13 @@ pub fn convert(
     } else {
         let picked: Vec<_> = part_stems.iter().map(|(index, ..)| *index).collect();
         let stop = || req.cancel.is_cancelled();
-        let processing = Processing::new(req.workers, &stop);
         let mut mix = audio::stems::mix(
             stems,
             |index| song.has_part(index),
             &picked,
             scratch.path(),
-            &processing,
+            req.workers,
+            &stop,
         )
         .map_err(mix_error)?;
         let mut add_stem = |id: &str, name: &str, default: bool, mut data: std::fs::File| {
