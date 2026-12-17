@@ -147,7 +147,7 @@ fn find_moov(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
     let end = file.seek(SeekFrom::End(0)).ok()?;
     let mut at = 0;
     let mut first = true;
-    while at + 8 <= end {
+    while end - at >= 8 {
         file.seek(SeekFrom::Start(at)).ok()?;
         let mut head = [0; 16];
         file.read_exact(&mut head[..8]).ok()?;
@@ -278,6 +278,11 @@ mod tests {
         let at = zero.windows(4).position(|w| w == b"mvhd").unwrap() + 4 + 12;
         zero[at..at + 4].fill(0);
         assert_eq!(read(zero), None);
+        // a full box version this reader does not know
+        let mut unknown = file(&[(2500, 2112)]);
+        let at = unknown.windows(4).position(|w| w == b"elst").unwrap() + 4;
+        unknown[at] = 2;
+        assert_eq!(read(unknown), None);
         // a lead-in past the frames a usize counts cuts them all
         let span = Span {
             ticks: u64::MAX,
