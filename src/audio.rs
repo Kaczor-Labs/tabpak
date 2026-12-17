@@ -21,6 +21,7 @@ use symphonia::core::meta::MetadataOptions;
 use crate::domain::VideoId;
 use crate::host;
 
+mod edit;
 mod pool;
 pub(crate) mod stems;
 
@@ -137,14 +138,24 @@ struct PcmStream {
     spec: Option<(u32, usize)>,
     chunk: Vec<f32>,
     range: Range<usize>,
-    /// Lead-in frames still to cut, decided at the first frames: the track's delay, unless a packet has cut its own.
+    /// What an MP4 file's edit list plays of its track.
+    edit: Option<edit::Edit>,
+    /// Lead-in frames still to cut, decided at the first frames: the track's delay, else the edit's lead-in, unless
+    /// a packet has cut its own.
     skip: Option<usize>,
+    /// Frames still to give when the edit list ends the track early, decided with `skip`.
+    left: Option<usize>,
     trimmed: bool,
     has_samples: bool,
 }
 
 impl PcmStream {
-    fn open(source: Box<dyn MediaSource>, ext: &str) -> Result<Self, String> {
+    fn open(mut source: Box<dyn MediaSource>, ext: &str) -> Result<Self, String> {
+        let edit = if source.is_seekable() {
+            edit::sound_edit(&mut source)
+        } else {
+            None
+        };
         let format = probe(source, ext)?;
         let track = format
             .default_track(TrackType::Audio)
@@ -160,7 +171,9 @@ impl PcmStream {
             spec: None,
             chunk: Vec::new(),
             range: 0..0,
+            edit,
             skip: None,
+            left: None,
             trimmed: false,
             has_samples: false,
         })
@@ -184,6 +197,9 @@ impl PcmStream {
     /// Decode up to the next frames; false at the end of the track.
     fn advance(&mut self) -> Result<bool, String> {
         loop {
+            if self.left == Some(0) {
+                return Ok(false);
+            }
             let Some(packet) = self.format.next_packet().map_err(|e| e.to_string())? else {
                 return if self.has_samples {
                     Ok(false)
@@ -210,14 +226,28 @@ impl PcmStream {
                 continue;
             }
             self.has_samples = true;
-            // Ogg can name the lead-in on the track instead of on its first packets: 6.5 ms in Songsterr's Opus
-            let delay = self.track.delay.unwrap_or(0) as usize;
-            let skip = self
-                .skip
-                .get_or_insert(if self.trimmed { 0 } else { delay });
+            if self.skip.is_none() {
+                // Ogg can name the lead-in on the track instead of on its first packets: 6.5 ms in Songsterr's
+                // Opus. An MP4 file names it in its edit list, with the frames it plays after it.
+                let edit = self.edit.as_ref().filter(|_| self.track.delay.is_none());
+                let delay = match (self.track.delay, edit) {
+                    (Some(delay), _) => delay as usize,
+                    (None, Some(edit)) => edit.skip(spec.0),
+                    (None, None) => 0,
+                };
+                self.skip = Some(if self.trimmed { 0 } else { delay });
+                self.left = edit.and_then(|edit| edit.keep(spec.0));
+            }
+            let skip = self.skip.as_mut().expect("decided above");
             let cut = (*skip).min(frames - lead - tail);
             *skip -= cut;
-            self.range = (lead + cut) * count..(frames - tail) * count;
+            let start = lead + cut;
+            let mut end = frames - tail;
+            if let Some(left) = &mut self.left {
+                end = start + (end - start).min(*left);
+                *left -= end - start;
+            }
+            self.range = start * count..end * count;
             if !self.range.is_empty() {
                 return Ok(true);
             }
@@ -636,6 +666,23 @@ mod tests {
         assert_eq!(
             onsets(8000, &[mono.clone(), mono], 12000),
             (vec![0.5, 1.3], 1.4)
+        );
+    }
+
+    #[test]
+    fn an_m4a_plays_only_the_frames_its_edit_list_names() {
+        // ffmpeg's AAC: 1024 frames of lead-in the edit list skips, then two seconds with clicks at 4000 and 24000
+        let pcm =
+            decode_bytes(include_bytes!("../tests/fixtures/file.m4a").to_vec(), "m4a").unwrap();
+        let mono = &pcm.channels[0];
+        let loudest = |from: usize, to: usize| {
+            (from..to)
+                .max_by(|&a, &b| mono[a].abs().total_cmp(&mono[b].abs()))
+                .unwrap()
+        };
+        assert_eq!(
+            (mono.len(), loudest(0, 14_000), loudest(14_000, mono.len())),
+            (32_000, 4000, 24_000)
         );
     }
 

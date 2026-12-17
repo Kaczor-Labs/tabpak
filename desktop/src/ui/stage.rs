@@ -8,16 +8,16 @@ use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
 use qrs_ui::widgets::{self, ButtonStyle, Segmented};
 
+use crate::{open::open_path, quickrs};
 use tabpak::convert::{Source, Step};
 use tabpak::domain::{Kind, Offset, clock};
 use tabpak::feedpak::Saved;
 use tabpak::song::PlannedStem;
-use tabpak::{host, quickrs};
 
 use super::drawing::{
     caption, density_strip, line, line_mid, notice, para, part_label, texture, thousands,
 };
-use super::{App, Job, SoundChoice, Stage};
+use super::{App, Job, Loaded, SoundChoice, Stage};
 
 const OFFSET_ERROR: &str = "Type the shift in milliseconds, like -30 or 12.5.";
 
@@ -27,6 +27,42 @@ pub(super) fn offset_seconds(source: &Source, offset_ms: &str) -> Result<Offset,
         return Ok(Offset::ZERO);
     }
     Offset::parse_ms(offset_ms).ok_or(OFFSET_ERROR)
+}
+
+impl Job {
+    /// Forget a finished conversion once the player changes what it was made from; one under way goes on.
+    pub(super) fn forget_result(&mut self) {
+        if !matches!(self, Job::Running { .. }) {
+            *self = Job::Idle;
+        }
+    }
+}
+
+impl Loaded {
+    /// Whether Convert can start, or what to do first.
+    pub(super) fn ready(&self, has_ytdlp: bool) -> Result<(), &'static str> {
+        if !self.picked.contains(&true) {
+            return Err("Switch on at least one part");
+        }
+        match self.sound {
+            SoundChoice::Recording if self.song.videos().is_empty() => {
+                Err("No recording is synced to this tab: pick another sound")
+            }
+            SoundChoice::Recording if !has_ytdlp => {
+                Err("Recordings need yt-dlp: install it, or pick Songsterr sound")
+            }
+            SoundChoice::Songsterr if !self.song.has_songsterr_sound() => {
+                Err("Songsterr has no sound for this tab: pick another sound")
+            }
+            SoundChoice::File => match &self.file {
+                None => Err("Browse for your audio file first"),
+                Some(file) => {
+                    offset_seconds(&Source::File(file.clone()), &self.offset_ms).map(drop)
+                }
+            },
+            _ => Ok(()),
+        }
+    }
 }
 
 impl App {
@@ -248,7 +284,7 @@ impl App {
             th.text,
             tw,
         );
-        let (seconds, real) = song.length();
+        let (seconds, real) = loaded.length;
         let about = format!(
             "{}  \u{00b7}  {}{}  \u{00b7}  {} measures  \u{00b7}  tabbed by {}",
             song.artist,
@@ -266,7 +302,7 @@ impl App {
             th.text_2,
             tw,
         );
-        let synced = song.sync_summary();
+        let synced = loaded.synced;
         let sync = match synced {
             None => "No recording is synced to this tab: use Songsterr's sound".to_string(),
             Some(points) if points >= song.measures => {
@@ -311,7 +347,7 @@ impl App {
             pos2(left.min.x, left.min.y + 24.0),
             vec2(left.width(), 46.0),
         );
-        let mut options = Segmented::new(&SoundChoice::LABELS, Some(self.prefs.sound.index()));
+        let mut options = Segmented::new(&SoundChoice::LABELS, Some(loaded.sound.index()));
         options.size = 13.0;
         let natural = widgets::segment_widths(&ctx, &SoundChoice::LABELS, 13.0, options.pad);
         // every label whole when there is room, the spare shared out; never wider than the track
@@ -327,10 +363,11 @@ impl App {
         });
         let (_, clicked) = widgets::segmented(ui, seg, "sound", &options);
         if let Some(choice) = clicked.filter(|_| !running) {
-            self.prefs.sound = SoundChoice::from_index(choice);
-            loaded.job = Job::Idle;
+            loaded.sound = SoundChoice::from_index(choice);
+            self.prefs.sound = loaded.sound;
+            loaded.job.forget_result();
         }
-        let about = match self.prefs.sound {
+        let about = match loaded.sound {
             SoundChoice::Recording if self.has_ytdlp => {
                 "The real recording, from the YouTube video Songsterr synced to the tab measure by measure."
             }
@@ -352,7 +389,7 @@ impl App {
             th.caption,
             left.width(),
         ) + 10.0;
-        if self.prefs.sound == SoundChoice::File {
+        if loaded.sound == SoundChoice::File {
             let well = Rect::from_min_size(pos2(left.min.x, y), vec2(left.width() - 110.0, 40.0));
             paint::inset(p, well, Some(12.0), 3.0, Fill::Base);
             let name = loaded
@@ -380,15 +417,20 @@ impl App {
                 "browse",
                 "Browse\u{2026}",
                 "",
-                ButtonStyle::default(),
+                ButtonStyle {
+                    enabled: !running,
+                    ..ButtonStyle::default()
+                },
             )
             .clicked()
+                && !running
                 && let Some(f) = rfd::FileDialog::new()
                     .set_title("Your audio file")
                     .add_filter("Audio", &["mp3", "m4a", "flac", "wav", "ogg", "opus"])
                     .pick_file()
             {
                 loaded.file = Some(f);
+                loaded.job.forget_result();
             }
             y += 52.0;
             line(
@@ -417,14 +459,18 @@ impl App {
                 .font(egui::FontId::new(14.0, text::family(500)))
                 .text_color(th.text)
                 .hint_text(egui::RichText::new("0").color(th.caption))
-                .desired_width(off.width() - 24.0);
-            ui.put(
+                .desired_width(off.width() - 24.0)
+                .interactive(!running);
+            let typed = ui.put(
                 Rect::from_min_size(
                     pos2(off.min.x + 12.0, off.min.y + 8.0),
                     vec2(off.width() - 24.0, 20.0),
                 ),
                 edit,
             );
+            if typed.changed() {
+                loaded.job.forget_result();
+            }
         }
 
         // 2: the parts
@@ -436,7 +482,7 @@ impl App {
 
         // what quickRS will get: the tracks its mixer shows
         let mut tracks: Vec<(String, &str)> = Vec::new();
-        match self.prefs.sound {
+        match loaded.sound {
             SoundChoice::Songsterr => {
                 let picked: Vec<usize> = song
                     .parts
@@ -466,13 +512,13 @@ impl App {
             SoundChoice::File => tracks.push(("Your file".into(), "one track")),
         }
         let room = left.max.y
-            - (y + if self.prefs.sound == SoundChoice::File {
+            - (y + if loaded.sound == SoundChoice::File {
                 46.0
             } else {
                 0.0
             })
             - 8.0;
-        if self.prefs.sound != SoundChoice::File && room >= 70.0 {
+        if loaded.sound != SoundChoice::File && room >= 70.0 {
             let rows = (((room - 44.0) / 26.0) as usize).min(tracks.len());
             let well = Rect::from_min_size(
                 pos2(left.min.x, y + 4.0),
@@ -620,23 +666,13 @@ impl App {
             density_strip(p, strip, &part.density, on);
             if resp.clicked() && !running {
                 loaded.picked[i] = !on;
-                loaded.job = Job::Idle;
+                loaded.job.forget_result();
             }
         }
         let p = full;
 
         // 3: convert, and how it's going
-        let ready = match (count, self.prefs.sound, &loaded.file) {
-            (0, ..) => Err("Switch on at least one part"),
-            (_, SoundChoice::Recording, _) if !self.has_ytdlp => {
-                Err("Recordings need yt-dlp: install it, or pick Songsterr sound")
-            }
-            (_, SoundChoice::Songsterr, _) if !song.has_songsterr_sound() => {
-                Err("Songsterr has no sound for this tab: pick another sound")
-            }
-            (_, SoundChoice::File, None) => Err("Browse for your audio file first"),
-            _ => Ok(()),
-        };
+        let ready = loaded.ready(self.has_ytdlp);
         let go = Rect::from_min_size(foot.min, vec2(200.0, 46.0));
         let done = matches!(loaded.job, Job::Done(_));
         // once the song is made, quickRS is the next step: the glass key moves there
@@ -763,7 +799,7 @@ impl App {
             )
             .clicked()
             {
-                self.problem = host::open_path(&path, true).err();
+                self.problem = open_path(&path, true).err();
             }
             let open = Rect::from_min_size(
                 pos2(foot.max.x - 136.0, foot.min.y + 5.0),

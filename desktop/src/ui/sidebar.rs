@@ -9,8 +9,8 @@ use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
 use qrs_ui::widgets::{self, ButtonStyle};
 
+use crate::{open::open_path, quickrs};
 use tabpak::error::Error;
-use tabpak::{host, quickrs};
 
 use super::drawing::{home_short, line, logo, para, side_caption, texture};
 use super::{App, Stage};
@@ -23,7 +23,7 @@ fn open_folder(dir: &Path) -> Result<(), Error> {
             "Pick another folder with Change.",
         )
     })?;
-    host::open_path(dir, false)
+    open_path(dir, false)
 }
 
 impl App {

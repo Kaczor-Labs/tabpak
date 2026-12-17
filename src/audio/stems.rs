@@ -30,7 +30,6 @@ pub(crate) enum MixError {
     Empty,
     Encode(String),
     Write(String),
-    Cancelled,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -121,7 +120,6 @@ impl From<Halt<Failure>> for MixError {
             Halt::Failed(Failure::Decode(_, error)) => Self::Decode(error),
             Halt::Failed(Failure::Encode(error)) | Halt::Broken(error) => Self::Encode(error),
             Halt::Failed(Failure::Write(error)) => Self::Write(error),
-            Halt::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -294,7 +292,7 @@ struct Encoded<'a> {
 impl Write for Encoded<'_> {
     fn write(&mut self, block: &[u8]) -> io::Result<usize> {
         if self.stop.stopped() {
-            return Err(io::Error::other("stem processing was cancelled"));
+            return Err(io::Error::other("stem processing stopped"));
         }
         {
             let mut total = self.total.lock().unwrap();
@@ -471,7 +469,6 @@ pub(crate) fn mix(
     picked: &[usize],
     scratch: &Path,
     workers: NonZeroUsize,
-    cancelled: &dyn Fn() -> bool,
 ) -> Result<StemMix, MixError> {
     let mut sources = Vec::new();
     for (index, bytes) in stems {
@@ -496,13 +493,8 @@ pub(crate) fn mix(
             return Err(MixError::Rates(rates));
         }
         let stop = Stop::default();
-        let analysis = match pool::run(
-            workers,
-            &stop,
-            cancelled,
-            || (),
-            |pool| analyze(pool, &sources, rate),
-        ) {
+        let analysis = match pool::run(workers, &stop, || (), |pool| analyze(pool, &sources, rate))
+        {
             Ok(analysis) => analysis,
             Err(Halt::Failed(Failure::Decode(at, _))) if sources[at].role == Role::Unlisted => {
                 // A failed unlisted stem may already have added to the peak.
@@ -518,10 +510,8 @@ pub(crate) fn mix(
             total: Mutex::new(0),
             stop: &stop,
         };
-        return pool::run(workers, &stop, cancelled, Writers::new, |pool| {
-            let mix = encode(pool, &sources, &output, analysis)?;
-            pool.check_cancelled()?;
-            Ok(mix)
+        return pool::run(workers, &stop, Writers::new, |pool| {
+            encode(pool, &sources, &output, analysis)
         })
         .map_err(MixError::from);
     }

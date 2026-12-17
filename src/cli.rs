@@ -16,7 +16,7 @@ tabpak info <link or id>     list the song's parts
 tabpak search <words>        find songs on Songsterr
 tabpak convert <link or id>  write the feedpak
 tabpak convert <score.json> --audio <file>   convert without the network
-    --only bass|guitar|all   convert these parts (default: the kind the link names, else all)
+    --only bass|guitar|all   convert these parts (default: bass for a bass tab's link, else all)
                             if repeated, the last --only wins
     --audio recording|songsterr|<file>   where the sound comes from (default: recording)
     --video <YouTube id>     take the recording and its sync from this video

@@ -5,7 +5,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::error::Error;
+use tabpak::error::Error;
 
 /// quickRS's settings file on this computer, when quickRS has run here.
 pub fn config() -> Option<PathBuf> {

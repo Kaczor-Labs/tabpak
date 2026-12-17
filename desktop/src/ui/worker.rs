@@ -64,7 +64,7 @@ impl App {
         let Stage::Song(loaded) = &mut self.stage else {
             return;
         };
-        let Some(source) = self.prefs.sound.source(loaded.file.as_ref()) else {
+        let Some(source) = loaded.sound.source(loaded.file.as_ref()) else {
             return;
         };
         let offset = match offset_seconds(&source, &loaded.offset_ms) {
