@@ -417,9 +417,13 @@ impl App {
                 "browse",
                 "Browse\u{2026}",
                 "",
-                ButtonStyle::default(),
+                ButtonStyle {
+                    enabled: !running,
+                    ..ButtonStyle::default()
+                },
             )
             .clicked()
+                && !running
                 && let Some(f) = rfd::FileDialog::new()
                     .set_title("Your audio file")
                     .add_filter("Audio", &["mp3", "m4a", "flac", "wav", "ogg", "opus"])
@@ -455,7 +459,8 @@ impl App {
                 .font(egui::FontId::new(14.0, text::family(500)))
                 .text_color(th.text)
                 .hint_text(egui::RichText::new("0").color(th.caption))
-                .desired_width(off.width() - 24.0);
+                .desired_width(off.width() - 24.0)
+                .interactive(!running);
             let typed = ui.put(
                 Rect::from_min_size(
                     pos2(off.min.x + 12.0, off.min.y + 8.0),

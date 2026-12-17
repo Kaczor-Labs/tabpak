@@ -15,9 +15,11 @@ struct Span {
 }
 
 impl Span {
+    /// The frames at `rate`; a count past `usize` saturates, so a bogus lead-in cuts every frame and the decode fails.
     fn frames(self, rate: u32) -> usize {
-        let scale = u128::from(self.scale.max(1));
-        ((u128::from(self.ticks) * u128::from(rate) + scale / 2) / scale) as usize
+        let scale = u128::from(self.scale);
+        usize::try_from((u128::from(self.ticks) * u128::from(rate) + scale / 2) / scale)
+            .unwrap_or(usize::MAX)
     }
 }
 
@@ -72,9 +74,18 @@ fn be_u64(data: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?))
 }
 
-/// The timescale of an `mvhd` or `mdhd` body.
+/// Whether a full box's body is version 1 (64-bit fields); None for a version this reader does not know.
+fn wide(body: &[u8]) -> Option<bool> {
+    match body.first()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// The timescale of an `mvhd` or `mdhd` body; None for a timescale of 0.
 fn timescale(header: &[u8]) -> Option<u32> {
-    be_u32(header, if header.first()? == &1 { 20 } else { 12 })
+    be_u32(header, if wide(header)? { 20 } else { 12 }).filter(|&scale| scale > 0)
 }
 
 /// The edit of a `moov` body's first sound track: one edit at normal speed, or none.
@@ -91,7 +102,7 @@ fn sound_edit_in(moov: &[u8]) -> Option<Edit> {
         })?;
     let media_scale = timescale(child(child(trak, b"mdia")?, b"mdhd")?)?;
     let elst = child(child(trak, b"edts")?, b"elst")?;
-    let wide = elst.first()? == &1;
+    let wide = wide(elst)?;
     // one edit only: an empty edit (a pause) or a second one would need frames this reader does not make
     if be_u32(elst, 4)? != 1 {
         return None;
@@ -153,7 +164,7 @@ fn find_moov(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
             }
             size => (8, u64::from(size)),
         };
-        if size < start || at + size > end {
+        if size < start || size > end - at {
             return None;
         }
         if &kind == b"moov" {
@@ -226,6 +237,53 @@ mod tests {
         );
         assert_eq!((edit.skip(24_000), edit.keep(24_000)), (1056, Some(60_000)));
         assert_eq!(read(file(&[(0, 1024)])).unwrap().keep(48_000), None);
+    }
+
+    #[test]
+    fn version_1_boxes_and_64_bit_sizes_are_read() {
+        let mut mvhd = vec![1, 0, 0, 0];
+        mvhd.extend([0; 16]);
+        mvhd.extend(1000u32.to_be_bytes());
+        mvhd.extend([0; 8]);
+        let mut mdhd = mvhd.clone();
+        mdhd[20..24].copy_from_slice(&44_100u32.to_be_bytes());
+        let mut elst = vec![1, 0, 0, 0];
+        elst.extend(1u32.to_be_bytes());
+        elst.extend(2000u64.to_be_bytes());
+        elst.extend(2048u64.to_be_bytes());
+        elst.extend(0x0001_0000u32.to_be_bytes());
+        let mut hdlr = vec![0; 8];
+        hdlr.extend(b"soun");
+        let mdia = [atom(b"mdhd", &mdhd), atom(b"hdlr", &hdlr)].concat();
+        let trak = [atom(b"edts", &atom(b"elst", &elst)), atom(b"mdia", &mdia)].concat();
+        let moov = [atom(b"mvhd", &mvhd), atom(b"trak", &trak)].concat();
+        // an mdat with a 64-bit size before the moov
+        let mut mdat = 1u32.to_be_bytes().to_vec();
+        mdat.extend(b"mdat");
+        mdat.extend(24u64.to_be_bytes());
+        mdat.extend([0; 8]);
+        let edit = read([atom(b"ftyp", b"M4A "), mdat, atom(b"moov", &moov)].concat()).unwrap();
+        assert_eq!((edit.skip(44_100), edit.keep(44_100)), (2048, Some(88_200)));
+    }
+
+    #[test]
+    fn a_bogus_size_or_timescale_leaves_the_frames_alone() {
+        // a 64-bit size that would wrap past the end of the file
+        let mut huge = atom(b"ftyp", b"M4A ");
+        huge.extend(1u32.to_be_bytes());
+        huge.extend(b"free");
+        huge.extend((u64::MAX - 11).to_be_bytes());
+        assert_eq!(read(huge), None);
+        let mut zero = file(&[(2500, 2112)]);
+        let at = zero.windows(4).position(|w| w == b"mvhd").unwrap() + 4 + 12;
+        zero[at..at + 4].fill(0);
+        assert_eq!(read(zero), None);
+        // a lead-in past the frames a usize counts cuts them all
+        let span = Span {
+            ticks: u64::MAX,
+            scale: 1,
+        };
+        assert_eq!(span.frames(48_000), usize::MAX);
     }
 
     #[test]
