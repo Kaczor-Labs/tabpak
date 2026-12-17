@@ -27,8 +27,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-fastframe-dirs.workspace = true
-fastframe-file.workspace = true
 serde_json.workspace = true
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 flate2 = "1"

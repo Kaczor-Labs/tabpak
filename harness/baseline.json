@@ -13,9 +13,9 @@
       "full": {
         "rate": 16000,
         "channels": 1,
-        "frames": 33792,
-        "first_impulse": 5024,
-        "last_impulse": 25024
+        "frames": 32000,
+        "first_impulse": 4000,
+        "last_impulse": 24000
       }
     },
     "mp3": {

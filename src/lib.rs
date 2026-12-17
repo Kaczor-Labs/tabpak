@@ -10,7 +10,6 @@ pub mod error;
 pub mod feedpak;
 pub mod host;
 pub mod http;
-pub mod quickrs;
 mod score;
 pub mod song;
 pub mod songsterr;

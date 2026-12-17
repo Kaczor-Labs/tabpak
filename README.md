@@ -67,7 +67,7 @@ tabpak convert https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s
 
 To convert a local score without the network, run `tabpak convert <score.json> --audio <file>`.
 
-Songsterr stem processing uses up to four workers. Set `TABPAK_STEM_WORKERS=1` to process stems with one worker.
+Songsterr's stems download and mix on up to four workers. Set `TABPAK_STEM_WORKERS=1` to use one.
 
 `tabpak convert` takes:
 
@@ -93,9 +93,10 @@ Songsterr stem processing uses up to four workers. Set `TABPAK_STEM_WORKERS=1` t
 | `src/feedpak.rs` | The feedpak file: manifest, zip, and reading back the songs already made. |
 | `src/convert.rs` | One conversion from start to end, and the check of notes against Songsterr's sound. |
 | `src/http.rs`, `src/error.rs` | Fetching over HTTPS, and errors that say what failed and what to do next. |
-| `src/host.rs`, `src/quickrs.rs` | The computer: folders, helper programs and opening files; quickRS's settings, song folders and theme. |
+| `src/host.rs` | The computer: folders, helper programs, and how many threads Songsterr's stems take. |
 | `src/cli.rs`, `src/main.rs` | The terminal commands and the `tabpak` program that runs them. |
 | `desktop/` | The window, as the package `tabpak-desktop`, so `tabpak` builds without it. |
+| `desktop/src/quickrs.rs`, `desktop/src/open.rs` | quickRS on this computer: its settings, song folders and theme, and starting it; opening files and folders in the file browser. |
 | `desktop/src/ui/` | The window: its state in `mod.rs`, drawing in `stage.rs` and `sidebar.rs` with the pieces they share in `drawing.rs`, background work in `worker.rs`, settings in `prefs.rs`. |
 | `desktop/examples/shots.rs` | Draws every state of the window to PNG files without opening a window. |
 | `desktop/tests/window.rs` | Draws the window's offline states headless. |

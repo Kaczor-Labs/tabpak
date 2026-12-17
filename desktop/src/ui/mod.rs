@@ -22,9 +22,11 @@ use tabpak::convert::{Done, Step};
 use tabpak::domain::Kind;
 use tabpak::error::Error;
 use tabpak::feedpak::Saved;
+use tabpak::host;
 use tabpak::song::Song;
 use tabpak::songsterr::{self, SearchHit};
-use tabpak::{host, quickrs};
+
+use crate::quickrs;
 
 use drawing::{line, notice};
 use worker::Msg;
@@ -59,6 +61,12 @@ fn install_look(ctx: &egui::Context) {
 /// The song on stage, with what the player set for it.
 struct Loaded {
     song: Song,
+    /// How long the song lasts in seconds, and whether a recording's sync says so rather than the tab's tempo.
+    length: (f64, bool),
+    /// How many measures the recording is synced at; None without a synced recording.
+    synced: Option<usize>,
+    /// The sound for this song: the one remembered, unless the song has no recording to take it from.
+    sound: SoundChoice,
     picked: Vec<bool>,
     cover_jpeg: Option<Vec<u8>>,
     cover: Option<egui::TextureHandle>,
@@ -213,13 +221,18 @@ impl App {
     fn show_song(&mut self, song: Song, cover: Option<Vec<u8>>, kind: Option<Kind>) {
         let on = song.parts_of(kind);
         let picked = song.parts.iter().map(|p| on.contains(&p.index)).collect();
-        if song.videos().is_empty()
+        let sound = if song.videos().is_empty()
             && self.prefs.sound == SoundChoice::Recording
             && song.has_songsterr_sound()
         {
-            self.prefs.sound = SoundChoice::Songsterr;
-        }
+            SoundChoice::Songsterr
+        } else {
+            self.prefs.sound
+        };
         self.stage = Stage::Song(Box::new(Loaded {
+            length: song.length(),
+            synced: song.sync_summary(),
+            sound,
             song,
             picked,
             cover_jpeg: cover,
@@ -435,6 +448,58 @@ mod tests {
             panic!("a song is on the stage");
         };
         &loaded.job
+    }
+
+    fn loaded(app: &mut App) -> &mut Loaded {
+        let Stage::Song(loaded) = &mut app.stage else {
+            panic!("a song is on the stage");
+        };
+        loaded
+    }
+
+    #[test]
+    fn a_song_without_a_video_plays_songsterr_sound_but_the_remembered_sound_stays() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Prefs::default());
+        app.show_song(song(), None, None); // the fixture has Songsterr's sound and no video
+        assert_eq!(loaded(&mut app).sound, SoundChoice::Songsterr);
+        assert_eq!(app.prefs.sound, SoundChoice::Recording);
+    }
+
+    #[test]
+    fn convert_waits_for_a_video_and_an_offset_it_can_read() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Prefs::default());
+        app.show_song(song(), None, None);
+        let loaded = loaded(&mut app);
+        loaded.sound = SoundChoice::Recording;
+        assert_eq!(
+            loaded.ready(true),
+            Err("No recording is synced to this tab: pick another sound")
+        );
+        loaded.sound = SoundChoice::File;
+        loaded.file = Some(PathBuf::from("song.m4a"));
+        loaded.offset_ms = "1,000".into();
+        assert_eq!(
+            loaded.ready(true),
+            Err("Type the shift in milliseconds, like -30 or 12.5.")
+        );
+        loaded.offset_ms = "-30".into();
+        assert_eq!(loaded.ready(true), Ok(()));
+    }
+
+    #[test]
+    fn a_change_forgets_a_finished_conversion_but_not_one_under_way() {
+        let mut failed = Job::Failed(Error::new("old", ""));
+        failed.forget_result();
+        assert!(matches!(failed, Job::Idle));
+        let mut running = Job::Running {
+            ticket: 1,
+            step: Step::Audio,
+            fraction: 0.5,
+        };
+        running.forget_result();
+        assert!(matches!(running, Job::Running { .. }));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use std::process::Command;
 
-const WINDOW_ONLY: [&str; 10] = [
+const WINDOW_ONLY: [&str; 12] = [
     "eframe",
     "egui",
     "wgpu",
@@ -15,6 +15,8 @@ const WINDOW_ONLY: [&str; 10] = [
     "arboard",
     "qrs-ui",
     "fastframe-graphics",
+    "fastframe-dirs",
+    "fastframe-file",
 ];
 
 #[test]

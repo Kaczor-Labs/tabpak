@@ -1,8 +1,8 @@
-//! The computer tabpak runs on: the home and songs folders, the helper programs it runs, opening files, and
-//! how many threads stem work may take.
+//! The computer tabpak runs on: the home and songs folders, the helper programs it runs, and how many threads
+//! stem work may take.
 
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use crate::error::Error;
@@ -57,37 +57,16 @@ pub(crate) fn tool(name: &str) -> Result<Command, Error> {
     Ok(cmd)
 }
 
-/// How many threads Songsterr's stems may take: `TABPAK_STEM_WORKERS` when it is set, else one a core.
+/// The most threads Songsterr's stems take, to download them and to mix them.
+pub const MAX_STEM_WORKERS: usize = 4;
+
+/// How many threads Songsterr's stems may take: `TABPAK_STEM_WORKERS` when it is set, else one a core, at most
+/// `MAX_STEM_WORKERS`.
 pub fn stem_workers() -> NonZeroUsize {
-    std::env::var("TABPAK_STEM_WORKERS")
+    let wanted = std::env::var("TABPAK_STEM_WORKERS")
         .ok()
         .and_then(|value| value.parse().ok())
         .or_else(|| std::thread::available_parallelism().ok())
-        .unwrap_or(NonZeroUsize::MIN)
-}
-
-/// Open a file or folder in the computer's file browser; `reveal` shows a file in its folder instead.
-pub fn open_path(path: &Path, reveal: bool) -> Result<(), Error> {
-    let mut cmd = if cfg!(windows) {
-        Command::new("explorer")
-    } else if cfg!(target_os = "macos") {
-        let mut c = Command::new("open");
-        if reveal {
-            c.arg("-R");
-        }
-        c
-    } else {
-        Command::new("xdg-open")
-    };
-    let target = if reveal && !cfg!(target_os = "macos") {
-        path.parent().unwrap_or(path)
-    } else {
-        path
-    };
-    cmd.arg(target).spawn().map(drop).map_err(|e| {
-        Error::new(
-            format!("{} didn't open ({e}).", target.display()),
-            "Open it from your file browser.",
-        )
-    })
+        .unwrap_or(NonZeroUsize::MIN);
+    wanted.min(NonZeroUsize::new(MAX_STEM_WORKERS).expect("not zero"))
 }

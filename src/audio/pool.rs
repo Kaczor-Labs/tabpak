@@ -8,14 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::thread;
 
-const MAX_LANES: usize = 4;
 const QUEUE_CAPACITY: usize = 1;
 
-/// Why the work stopped: the first job that failed, a lane that broke, or a cancel.
+/// Why the work stopped: the first job that failed, or a lane that broke.
 pub(super) enum Halt<E> {
     Failed(E),
     Broken(String),
-    Cancelled,
 }
 
 /// The work stopped; its `Stop` holds why.
@@ -58,7 +56,6 @@ type Task<'a, S> = Box<dyn FnOnce(&mut S) -> bool + Send + 'a>;
 pub(super) struct Pool<'a, S, E> {
     lanes: Vec<SyncSender<Task<'a, S>>>,
     stop: &'a Stop<E>,
-    cancelled: &'a dyn Fn() -> bool,
 }
 
 impl<'a, S: 'a, E: Send> Pool<'a, S, E> {
@@ -89,7 +86,6 @@ impl<'a, S: 'a, E: Send> Pool<'a, S, E> {
         drop(answer);
         let mut values: Vec<Option<R>> = (0..count).map(|_| None).collect();
         for _ in 0..count {
-            self.check_cancelled()?;
             let (index, value) = answers.recv().map_err(|_| self.disconnected())?;
             if self.stop.stopped() {
                 return Err(Halted);
@@ -97,13 +93,6 @@ impl<'a, S: 'a, E: Send> Pool<'a, S, E> {
             values[index] = Some(value);
         }
         Ok(values.into_iter().flatten().collect())
-    }
-
-    pub fn check_cancelled(&self) -> Result<(), Halted> {
-        if (self.cancelled)() {
-            return Err(self.stop.fail(Halt::Cancelled));
-        }
-        Ok(())
     }
 
     fn disconnected(&self) -> Halted {
@@ -128,11 +117,11 @@ fn serve<S, E>(mut state: S, tasks: Receiver<Task<'_, S>>, stop: &Stop<E>) {
     }
 }
 
-/// Run `work` on up to four lanes, each starting from `state()`. The first failure or a cancel stops them all.
+/// Run `work` on up to `host::MAX_STEM_WORKERS` lanes, each starting from `state()`. The first failure stops them
+/// all.
 pub(super) fn run<'a, S: 'a, E: Send, T>(
     lanes: NonZeroUsize,
     stop: &'a Stop<E>,
-    cancelled: &'a dyn Fn() -> bool,
     state: impl Fn() -> S + Sync,
     work: impl FnOnce(&Pool<'a, S, E>) -> Result<T, Halted>,
 ) -> Result<T, Halt<E>> {
@@ -140,9 +129,8 @@ pub(super) fn run<'a, S: 'a, E: Send, T>(
         let mut pool = Pool {
             lanes: Vec::new(),
             stop,
-            cancelled,
         };
-        for _ in 0..lanes.get().min(MAX_LANES) {
+        for _ in 0..lanes.get().min(crate::host::MAX_STEM_WORKERS) {
             let (send, tasks) = sync_channel(QUEUE_CAPACITY);
             let state = &state;
             thread::Builder::new()

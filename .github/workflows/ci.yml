@@ -53,7 +53,12 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-nextest@0.9.154
+
       # Clippy and Test run even when an earlier check fails, so one red check hides no other.
+      # Test runs nextest with the settings in .config/nextest.toml, as the README does.
       - name: Format
         run: cargo fmt --all --check
 
@@ -63,7 +68,7 @@ jobs:
 
       - name: Test
         if: ${{ !cancelled() }}
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked
 
   secrets:
     name: Secret scan

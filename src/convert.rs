@@ -3,7 +3,6 @@
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
@@ -19,6 +18,7 @@ use crate::feedpak::{
     CompressionMethod::{Deflated, Stored},
     Entry, Manifest, Provenance, Stem,
 };
+use crate::host;
 use crate::http::Transport;
 use crate::song::{Part, PlannedStem, Song, SongOrigin};
 use crate::songsterr;
@@ -36,20 +36,6 @@ pub enum Source {
     File(PathBuf),
 }
 
-/// Stops a conversion that is under way; every clone stops the same one.
-#[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
-
-impl CancelToken {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Request {
     /// Part numbers to convert.
@@ -59,9 +45,8 @@ pub struct Request {
     /// Moves every note later (negative: earlier): for a file of the player's own that starts earlier or
     /// later than the video Songsterr synced.
     pub offset: Offset,
-    /// Threads for Songsterr's stems.
+    /// Threads for Songsterr's stems; more than `host::MAX_STEM_WORKERS` count as that many.
     pub workers: NonZeroUsize,
-    pub cancel: CancelToken,
 }
 
 impl Request {
@@ -73,7 +58,6 @@ impl Request {
             out_dir,
             offset: Offset::ZERO,
             workers: NonZeroUsize::MIN,
-            cancel: CancelToken::default(),
         }
     }
 }
@@ -136,14 +120,12 @@ fn stem_download_error(error: impl Display) -> Error {
     )
 }
 
-fn cancelled() -> Error {
-    Error::new("The conversion was cancelled.", "")
-}
-
-/// Download Songsterr's sound for every sounding track. A part's own stem must download; another may fail.
+/// Download Songsterr's sound for every sounding track on up to `workers` threads. A part's own stem must
+/// download, and once one fails no other download starts; another stem may fail.
 fn songsterr_stems(
     song: &Song,
     net: &dyn Transport,
+    workers: NonZeroUsize,
     report: &mut dyn FnMut(f32),
 ) -> Result<Vec<(usize, Vec<u8>)>, Error> {
     let SongOrigin::Songsterr {
@@ -159,15 +141,25 @@ fn songsterr_stems(
             "Use the recording instead.",
         ));
     };
-    let (tx, rx) = mpsc::channel();
     let total = sounding.len();
+    let lanes = workers.get().min(host::MAX_STEM_WORKERS);
+    let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        for lane in 0..4 {
-            let tx = tx.clone();
+        let (tx, rx) = mpsc::channel();
+        for lane in 0..lanes {
+            let (tx, failed) = (tx.clone(), &failed);
             scope.spawn(move || {
-                for &track in sounding.iter().skip(lane).step_by(4) {
-                    let url = songsterr::stem_url(*id, *revision, hash, track);
-                    let _ = tx.send((track, net.get(&url)));
+                for &track in sounding.iter().skip(lane).step_by(lanes) {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let data = net.get(&songsterr::stem_url(*id, *revision, hash, track));
+                    if data.is_err() && song.has_part(track) {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    if tx.send((track, data)).is_err() {
+                        break;
+                    }
                 }
             });
         }
@@ -191,7 +183,10 @@ fn json_bytes(value: &Value) -> Result<Vec<u8>, Error> {
 
 fn mix_error(error: MixError) -> Error {
     match error {
-        MixError::Decode(error) => stem_download_error(error),
+        MixError::Decode(error) => Error::new(
+            format!("Songsterr's sound didn't decode ({error})."),
+            "Try again, or use the recording.",
+        ),
         MixError::Rates(rates) => {
             let rates = rates
                 .iter()
@@ -212,7 +207,6 @@ fn mix_error(error: MixError) -> Error {
             format!("Couldn't save the audio ({error})."),
             "Check the free space and try again.",
         ),
-        MixError::Cancelled => cancelled(),
     }
 }
 
@@ -251,7 +245,7 @@ pub fn convert(
     let mut recording = None;
     let (label, kind) = match &req.source {
         Source::Songsterr => {
-            stems = songsterr_stems(song, net, &mut |f| report(Step::Audio, f))?;
+            stems = songsterr_stems(song, net, req.workers, &mut |f| report(Step::Audio, f))?;
             ("Songsterr sound".to_string(), "songsterr")
         }
         Source::File(path) => {
@@ -305,9 +299,6 @@ pub fn convert(
         (None, SongOrigin::LocalScore { sync, .. }) => sync.as_deref().unwrap_or_default(),
         (None, SongOrigin::Songsterr { .. }) => &[],
     };
-    if req.cancel.is_cancelled() {
-        return Err(cancelled());
-    }
 
     // 2. the notes on the audio
     report(Step::Sync, -1.0);
@@ -331,9 +322,6 @@ pub fn convert(
     }
     let offset = req.offset.seconds();
     starts.iter_mut().for_each(|t| *t += offset);
-    if req.cancel.is_cancelled() {
-        return Err(cancelled());
-    }
 
     // 3. the pack
     report(Step::Pack, 0.0);
@@ -406,14 +394,12 @@ pub fn convert(
         audio.seconds
     } else {
         let picked: Vec<_> = part_stems.iter().map(|(index, ..)| *index).collect();
-        let stop = || req.cancel.is_cancelled();
         let mut mix = audio::stems::mix(
             stems,
             |index| song.has_part(index),
             &picked,
             scratch.path(),
             req.workers,
-            &stop,
         )
         .map_err(mix_error)?;
         let mut add_stem = |id: &str, name: &str, default: bool, mut data: std::fs::File| {
@@ -578,15 +564,8 @@ mod tests {
         offset: f64,
     ) -> Result<Done, Error> {
         let reference_dir = tempfile::tempdir().unwrap();
-        let reference = stem_fixture_with(
-            reference_dir.path(),
-            stems,
-            picked.clone(),
-            offset,
-            1,
-            false,
-        );
-        let parallel = stem_fixture_with(dir, stems, picked, offset, 4, false);
+        let reference = stem_fixture_with(reference_dir.path(), stems, picked.clone(), offset, 1);
+        let parallel = stem_fixture_with(dir, stems, picked, offset, 4);
         match (&reference, &parallel) {
             (Ok(a), Ok(b)) => assert_stem_parity(&a.path, &b.path),
             (Err(a), Err(b)) => assert_eq!(a, b),
@@ -595,46 +574,67 @@ mod tests {
         parallel
     }
 
-    /// Convert the fixture song with these stems as Songsterr's sound; `cancel` stops it as it starts the pack.
+    /// The fixture song with `tracks` tracks listed: parts 0 and 1, the rest keys.
+    fn fixture_song(tracks: usize) -> Song {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/song.json")).unwrap();
+        let mut meta = fixture["meta"].clone();
+        let listed = meta["tracks"].as_array_mut().unwrap();
+        listed.resize(tracks, json!({"instrumentId": 0}));
+        song_from(
+            &meta,
+            fixture["tracks"].as_array().unwrap().clone(),
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    /// The track a stem address names.
+    fn stem_track(url: &str) -> usize {
+        url.rsplit('/')
+            .next()
+            .unwrap()
+            .strip_suffix(".opus")
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// Convert the fixture song with these stems as Songsterr's sound.
     fn stem_fixture_with(
         dir: &Path,
         stems: &[Result<Vec<u8>, String>],
         picked: Vec<usize>,
         offset: f64,
         workers: usize,
-        cancel: bool,
     ) -> Result<Done, Error> {
-        let fixture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/song.json")).unwrap();
-        let mut meta = fixture["meta"].clone();
-        let listed = meta["tracks"].as_array_mut().unwrap();
-        listed.resize(stems.len(), json!({"instrumentId": 0}));
-        let song = song_from(
-            &meta,
-            fixture["tracks"].as_array().unwrap().clone(),
-            Vec::new(),
-        )
-        .unwrap();
+        let song = fixture_song(stems.len());
         let mut req = Request::new(picked, Source::Songsterr, dir.into());
         req.offset = Offset::from_seconds(offset).unwrap();
         req.workers = NonZeroUsize::new(workers).unwrap();
-        let token = req.cancel.clone();
         let net = |url: &str| -> Result<Vec<u8>, HttpError> {
-            let index: usize = url
-                .rsplit('/')
-                .next()
-                .unwrap()
-                .strip_suffix(".opus")
-                .unwrap()
-                .parse()
-                .unwrap();
-            stems[index].clone().map_err(HttpError::Failed)
+            stems[stem_track(url)].clone().map_err(HttpError::Failed)
         };
-        convert(&song, &req, &net, &mut |step, _| {
-            if cancel && step == Step::Pack {
-                token.cancel();
+        convert(&song, &req, &net, &mut |_, _| {})
+    }
+
+    #[test]
+    fn stem_downloads_take_the_workers_asked_for_and_stop_when_a_part_fails() {
+        let song = fixture_song(8);
+        let asked = std::sync::Mutex::new(Vec::new());
+        let net = |url: &str| -> Result<Vec<u8>, HttpError> {
+            let track = stem_track(url);
+            asked.lock().unwrap().push(track);
+            if track == 0 {
+                Err(HttpError::Failed("synthetic fetch failure".into()))
+            } else {
+                Ok(Vec::new())
             }
-        })
+        };
+        let error = songsterr_stems(&song, &net, NonZeroUsize::MIN, &mut |_| {}).unwrap_err();
+        assert!(error.summary.contains("didn't download"), "{error}");
+        // one worker: part 0's stem fails first, and no other download starts after it
+        assert_eq!(*asked.lock().unwrap(), [0]);
     }
 
     fn damaged_opus() -> Vec<u8> {
@@ -666,21 +666,19 @@ mod tests {
         bytes
     }
 
-    fn assert_stem_failure(cancel: bool, cause: &str) {
+    fn assert_stem_failure(cause: &str) {
         let dir = tempfile::tempdir().unwrap();
         let sibling = dir.path().join("keep.tmp");
         std::fs::write(&sibling, b"other job").unwrap();
         let source = include_bytes!("../tests/fixtures/0.opus").to_vec();
         let mut stems = vec![Ok(source); 3];
-        let pack = stem_fixture_with(dir.path(), &stems, vec![0, 1], 0.0, 2, false)
+        let pack = stem_fixture_with(dir.path(), &stems, vec![0, 1], 0.0, 2)
             .unwrap()
             .path;
         let previous = std::fs::read(&pack).unwrap();
-        if !cancel {
-            stems[1] = Ok(damaged_opus());
-        }
+        stems[1] = Ok(damaged_opus());
         let started = std::time::Instant::now();
-        let error = stem_fixture_with(dir.path(), &stems, vec![0, 1], 0.0, 2, cancel)
+        let error = stem_fixture_with(dir.path(), &stems, vec![0, 1], 0.0, 2)
             .unwrap_err()
             .to_string();
         assert!(error.contains(cause), "{error}");
@@ -692,12 +690,9 @@ mod tests {
 
     #[test]
     fn parallel_stems_report_midstream_decoder_error() {
-        assert_stem_failure(false, "opus: packet shorter than its framing requires");
-    }
-
-    #[test]
-    fn parallel_stems_stop_when_consumer_cancels() {
-        assert_stem_failure(true, "The conversion was cancelled.");
+        assert_stem_failure(
+            "Songsterr's sound didn't decode (malformed stream: opus: packet shorter than its framing requires)",
+        );
     }
 
     fn read_stem(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Pcm {
@@ -837,9 +832,12 @@ mod tests {
     #[test]
     fn failed_listed_stem_is_fatal_even_unpicked_and_other_failures_are_ignored() {
         let valid = Ok(wav(8000, &[vec![0.5; 8000]]));
-        for failure in [
-            Err("synthetic fetch failure".into()),
-            Ok(b"invalid audio".to_vec()),
+        for (failure, cause) in [
+            (
+                Err("synthetic fetch failure".into()),
+                "sound didn't download",
+            ),
+            (Ok(b"invalid audio".to_vec()), "sound didn't decode"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let stems = [valid.clone(), failure.clone()];
@@ -847,7 +845,7 @@ mod tests {
                 let error = stem_fixture(dir.path(), &stems, picked, 0.0)
                     .unwrap_err()
                     .to_string();
-                assert!(error.contains("sound didn't download"), "{error}");
+                assert!(error.contains(cause), "{error}");
             }
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
             let stems = [valid.clone(), valid.clone(), failure];
