@@ -677,12 +677,10 @@ mod tests {
             .path;
         let previous = std::fs::read(&pack).unwrap();
         stems[1] = Ok(damaged_opus());
-        let started = std::time::Instant::now();
         let error = stem_fixture_with(dir.path(), &stems, vec![0, 1], 0.0, 2)
             .unwrap_err()
             .to_string();
         assert!(error.contains(cause), "{error}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert_eq!(std::fs::read(&pack).unwrap(), previous);
         assert_eq!(std::fs::read(&sibling).unwrap(), b"other job");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);

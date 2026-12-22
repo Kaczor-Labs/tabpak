@@ -53,7 +53,7 @@ In the window:
 
 1. Paste a Songsterr link (`Ctrl V`, `⌘V` on a Mac), or type a song or artist and pick it from the list. A link to a bass tab switches on the bass part; a link to a guitar tab, the guitar parts.
 2. Pick the sound and switch your parts on or off.
-3. Press Convert (`Ctrl Enter`). The song lands in your songs folder; "Play in quickRS" opens quickRS.
+3. Press Convert (`Ctrl Enter`, `⌘Enter` on a Mac). The song lands in your songs folder; "Play in quickRS" opens quickRS.
 
 From a terminal, `tabpak` does the same without the window (`cargo build --release` puts it in `target/release`):
 
@@ -63,61 +63,25 @@ tabpak info https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s455
 tabpak convert https://www.songsterr.com/a/wsa/metallica-master-of-puppets-tab-s455118 --only bass --audio songsterr
 ```
 
-`tabpak info` and `tabpak convert` also take the song's number, the first column `tabpak search` prints, in place of a link.
-
-To convert a local score without the network, run `tabpak convert <score.json> --audio <file>`.
-
-Songsterr's stems download and mix on up to four workers. Set `TABPAK_STEM_WORKERS=1` to use one.
-
-`tabpak convert` takes:
-
-| Flag | Meaning |
-| --- | --- |
-| `--only bass\|guitar\|all` | Convert these parts. The last `--only` wins. Without it: the bass parts for a link to a bass tab, else all. A tab with no part of the kind asked for converts all its parts. |
-| `--audio recording\|songsterr\|<file>` | Where the sound comes from; any other value is the path of your own audio file. Without it: `recording`. |
-| `--video <YouTube id>` | Take the recording and its sync from this video. `--video` and `--audio` both pick the sound: the later one wins. |
-| `--out <folder>` | Where the file goes. Without it: `~/quickRS-songs`. |
-| `--offset <seconds>` | Move every note by a finite number of seconds. Negative values move notes earlier. |
+`tabpak info` and `tabpak convert` also take the song's number, the first column `tabpak search` prints, in place of a link. `tabpak convert <score.json> --audio <file>` converts a local score without the network. `tabpak help` lists every flag.
 
 ## Map of the repo
 
 | Path | What it holds |
 | --- | --- |
-| `src/songsterr.rs` | Songsterr's pages and files: search, a song's parts, tab data, synced videos. |
-| `src/score.rs` | Reads and checks local score files. |
-| `src/song.rs` | A song to convert: its parts, timing and videos, where its tab comes from, and the stems a pack of Songsterr's sound gets. |
-| `src/domain.rs` | What tabpak knows about a song with no I/O: instruments and tunings, and checked inputs such as video IDs and offsets. |
-| `src/chart/` | Tab to chart: repeats unrolled, notes and techniques, note times from the tab's tempo as Songsterr's player counts them, measure times from the sync points. |
-| `src/audio.rs`, `src/audio/` | Sound in and out: yt-dlp download, decoding (AAC, Opus, MP3, FLAC, WAV, Ogg), Ogg Vorbis encoding, and Songsterr's stems mixed on a few worker threads. |
-| `src/cover.rs` | The cover: a synced video's thumbnail, cut to a square. |
-| `src/feedpak.rs` | The feedpak file: manifest, zip, and reading back the songs already made. |
-| `src/convert.rs` | One conversion from start to end, and the check of notes against Songsterr's sound. |
-| `src/http.rs`, `src/error.rs` | Fetching over HTTPS, and errors that say what failed and what to do next. |
-| `src/host.rs` | The computer: folders, helper programs, and how many threads Songsterr's stems take. |
-| `src/cli.rs`, `src/main.rs` | The terminal commands and the `tabpak` program that runs them. |
+| `src/` | The converter and the terminal program, as the package `tabpak`. `src/chart/` turns a tab into a chart and times the notes as Songsterr's player does. |
 | `desktop/` | The window, as the package `tabpak-desktop`, so `tabpak` builds without it. |
-| `desktop/src/quickrs.rs`, `desktop/src/open.rs` | quickRS on this computer: its settings, song folders and theme, and starting it; opening files and folders in the file browser. |
-| `desktop/src/ui/` | The window: its state in `mod.rs`, drawing in `stage.rs` and `sidebar.rs` with the pieces they share in `drawing.rs`, background work in `worker.rs`, settings in `prefs.rs`. |
-| `desktop/examples/shots.rs` | Draws every state of the window to PNG files without opening a window. |
-| `desktop/tests/window.rs` | Draws the window's offline states headless. |
-| `harness/` | Opens converted packs with quickRS's own player code and checks their stems and times; see `harness/README.md`. |
-| `tests/fixtures/` | The made-up tab, stems, cover and audio files the tests share, and `generate.py`, which makes them. |
-| `tests/offline.rs` | Runs the terminal commands and local score conversions without the network. |
-| `tests/deps.rs` | Holds `tabpak` free of the crates only the window needs. |
-| `tests/golden.rs`, `tests/golden/timing.jsonl` | Made-up tabs with the times Songsterr's player gives them, and the test that holds the converter to them. |
-| `AGENTS.md` | Rules for people and coding agents who change the code. |
-| `.github/workflows/ci.yml` | The checks every pull request runs: format, Clippy, the tests and a secret scan. |
-| `scripts/bundle-mac.sh` | Builds `Tabpak.app`. |
-| `assets/icon.png` | The app icon. |
-| `docs/` | The pictures in this README. |
+| `harness/` | Opens converted packs with quickRS's own player code and checks their stems and times. |
+| `tests/` | The converter's tests, the times Songsterr's player gives made-up tabs (`golden/`), and the made-up inputs with the script that makes them (`fixtures/`). |
 
 ## Develop and test
 
 ```sh
-cargo nextest run --workspace   # every test: the converter's, the headless window's and the pack harness's; settings in .config/nextest.toml
+cargo nextest run --workspace   # every test
 cargo nextest run               # only the converter's tests
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo run --release -p tabpak-harness --example long_eight_stem_pack   # a long conversion: eight 90-second stems (needs Python)
 cargo run -p tabpak-desktop --example shots -- shots ~/quickRS-songs   # every window state as a PNG in shots/ (needs the network)
 ```
 
@@ -128,8 +92,6 @@ To check converted songs with quickRS's own checker on a Mac:
 ```sh
 /Applications/quickRS.app/Contents/MacOS/quickrs-cli verify-library ~/quickRS-songs --audio --no-twins
 ```
-
-The window is egui, drawn with quickRS's `qrs-ui`; folders, safe file writes and graphics start-up come from [fastframe](https://github.com/crmne/fastframe).
 
 ## Fair use
 

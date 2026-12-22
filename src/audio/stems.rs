@@ -1,3 +1,5 @@
+//! Songsterr's stems decoded, mixed and encoded a block at a time on a few worker threads.
+
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;

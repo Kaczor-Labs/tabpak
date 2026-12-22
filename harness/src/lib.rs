@@ -1,3 +1,5 @@
+//! Opens converted packs with quickRS's own player code and checks their stems and times.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

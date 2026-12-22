@@ -1,3 +1,5 @@
+//! Charts, note times and tuning names of made-up tabs.
+
 use serde_json::{Value, json};
 
 use super::*;

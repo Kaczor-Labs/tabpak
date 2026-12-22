@@ -1,3 +1,6 @@
+//! Converted packs as quickRS's player reads them. `baseline.json` holds what that player decoded, frames counted
+//! from zero: compare the sound before changing it.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;

@@ -1,3 +1,5 @@
+//! The terminal commands and local score conversions, without the network.
+
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
