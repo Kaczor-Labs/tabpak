@@ -93,6 +93,8 @@ To check converted songs with quickRS's own checker on a Mac:
 /Applications/quickRS.app/Contents/MacOS/quickrs-cli verify-library ~/quickRS-songs --audio --no-twins
 ```
 
+The window is egui, drawn with quickRS's `qrs-ui`; folders, safe file writes and graphics start-up come from [fastframe](https://github.com/crmne/fastframe).
+
 ## Fair use
 
 Tabpak is not affiliated with Songsterr, YouTube or quickRS. It reads what Songsterr's own web player reads. Tabs belong to the people who wrote them and recordings to their owners: convert for your own practice, and do not share the files.
