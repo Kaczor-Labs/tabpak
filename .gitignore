@@ -4,3 +4,6 @@ dist/
 CLAUDE.local.md
 .env
 .env.*
+# made from other people's tabs and recordings
+*.feedpak
+/shots/

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Regenerate the short synthetic fixtures, or write a long set to a given directory."""
+"""Regenerate the short synthetic fixtures, or write a long set to a given directory.
+
+Needs FFmpeg with libopus and libmp3lame, and oggenc for the short set. Other codec versions change the encoded bytes
+and the decoded samples: compare the results before updating the fixtures or harness/baseline.json.
+"""
 
 import argparse
 import json

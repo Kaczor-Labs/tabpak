@@ -19,8 +19,6 @@ pub struct Part {
     pub name: String,
     pub kind: Kind,
     pub tuning_name: String,
-    pub strings: usize,
-    pub capo: i64,
     /// Notes and chords.
     pub notes: usize,
     /// How busy the part is in each played measure, 0 to 1.
@@ -409,8 +407,6 @@ fn assemble(
             name,
             kind: tab.kind,
             tuning_name: chart::tuning_name(&chart.tuning, tab.kind),
-            strings: tab.strings(),
-            capo: tab.capo,
             notes: chart.count(),
             density: chart::density(&tab, &own_timing.order),
             tab,

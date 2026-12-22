@@ -17,11 +17,13 @@ tabpak search <words>        find songs on Songsterr
 tabpak convert <link or id>  write the feedpak
 tabpak convert <score.json> --audio <file>   convert without the network
     --only bass|guitar|all   convert these parts (default: bass for a bass tab's link, else all)
-                            if repeated, the last --only wins
+                            if repeated, the last --only wins; a tab with no such part converts every part
     --audio recording|songsterr|<file>   where the sound comes from (default: recording)
     --video <YouTube id>     take the recording and its sync from this video
+                            --audio and --video both pick the sound: the later one wins
     --out <folder>           where the file goes (default: ~/quickRS-songs)
-    --offset <seconds>       move every note by a finite number of seconds (negative: earlier)";
+    --offset <seconds>       move every note by a finite number of seconds (negative: earlier)
+TABPAK_STEM_WORKERS=1        download and mix Songsterr's stems on one thread (default: one a core, at most 4)";
 
 const OFFSET_ERROR: &str = "--offset takes finite seconds, like -0.03";
 
@@ -186,6 +188,7 @@ pub fn run(args: &[String], net: &dyn Transport) -> Result<String, Error> {
             }
             out.push(done.path.display().to_string());
         }
+        Some("help" | "--help" | "-h") => out.push(USAGE.into()),
         _ => return Err(usage(USAGE)),
     }
     Ok(out.join("\n"))
@@ -193,7 +196,17 @@ pub fn run(args: &[String], net: &dyn Transport) -> Result<String, Error> {
 
 #[cfg(test)]
 mod tests {
+    use super::USAGE;
     use crate::http::HttpError;
+
+    #[test]
+    fn help_prints_the_commands_and_is_no_error() {
+        let net = |url: &str| -> Result<Vec<u8>, HttpError> { panic!("unexpected request: {url}") };
+        for word in ["help", "--help", "-h"] {
+            assert_eq!(super::run(&[word.into()], &net), Ok(USAGE.into()));
+        }
+        assert!(super::run(&["hlep".into()], &net).is_err());
+    }
 
     #[test]
     fn convert_refuses_a_bad_video_id_before_any_request() {

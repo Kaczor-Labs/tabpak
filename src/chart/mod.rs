@@ -11,11 +11,9 @@ mod timeline;
 mod timing;
 mod tuning;
 
-pub use notes::{
-    Anchor, Bend, Chart, Chord, Handshape, Harmonic, Legato, Marks, Note, Pick, Slide, Template,
-};
+pub use notes::Chart;
 pub use timeline::{density, section_marks, timeline};
-pub use timing::{Slot, TimingGrid, play_order, slot_times};
+pub use timing::{TimingGrid, play_order, slot_times};
 pub use tuning::{tuning_name, tuning_offsets};
 
 /// Beat durations that add up past what tabpak counts exactly.

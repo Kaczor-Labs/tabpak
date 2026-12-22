@@ -1,10 +1,6 @@
 # Public checks for every pull request and every push to main.
 #
-# This runs only what needs nothing private: formatting, Clippy, the tests
-# (with the golden timing tests in tests/golden/timing.jsonl, the headless
-# window test and the pack harness) and a secret scan. The check against Songsterr's own player on
-# real songs needs the maintainers' private test kit, so it stays a local
-# check outside this workflow (see AGENTS.md).
+# The check against Songsterr's own player on real songs stays outside this workflow (see AGENTS.md).
 
 name: CI
 
@@ -58,7 +54,6 @@ jobs:
           tool: cargo-nextest@0.9.154
 
       # Clippy and Test run even when an earlier check fails, so one red check hides no other.
-      # Test runs nextest with the settings in .config/nextest.toml, as the README does.
       - name: Format
         run: cargo fmt --all --check
 

@@ -1,5 +1,6 @@
 //! The window draws its states without the network, built the way the app builds it.
 
+use eframe::egui;
 use egui_kittest::Harness;
 use tabpak::error::Error;
 use tabpak_desktop::ui::{App, Prefs, SIZE, Scene, Shown};
